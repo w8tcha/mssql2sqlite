@@ -66,8 +66,28 @@ jobs:
         shell: pwsh
         run: Compress-Archive -Path publish\* -DestinationPath "SqlConverter-${{ steps.version.outputs.version }}-win-x64.zip"
 
+      - name: Build release notes from commits
+        if: steps.check_tag.outputs.exists == 'false'
+        shell: pwsh
+        run: |
+          # Commits since the last release tag (tags are fetched, checkout uses fetch-depth: 0)
+          $previousTag = git describe --tags --abbrev=0 2>$null
+          $range = if ($previousTag) { "$previousTag..HEAD" } else { "HEAD" }
+          Write-Host "Commit range: $range"
+
+          # Subject lines without merge commits and without dependency bumps
+          $commits = git log $range --no-merges --pretty=format:"- %s (%h)" |
+            Where-Object { $_ -and ($_ -cnotmatch '^- Bump ') }
+
+          $notes = "## Changes`n`n"
+          $notes += if ($commits) { ($commits -join "`n") } else { "- No changes" }
+          $notes += "`n"
+
+          Set-Content -Path release-notes.md -Value $notes -Encoding utf8
+          Get-Content release-notes.md
+
       - name: Create GitHub release
         if: steps.check.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${{ steps.version.outputs.tag }}" "SqlConverter-${{ steps.version.outputs.version }}-win-x64.zip" --repo $env:GITHUB_REPOSITORY --title "SqlConverter ${{ steps.version.outputs.tag }}" --generate-notes
+        run: gh release create "${{ steps.version.outputs.tag }}" "SqlConverter-${{ steps.version.outputs.version }}-win-x64.zip" --repo $env:GITHUB_REPOSITORY --title "SqlConverter ${{ steps.version.outputs.tag }}" --notes-file release-notes.md --target "${{ github.event.workflow_run.head_sha }}"
