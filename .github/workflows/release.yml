@@ -14,7 +14,8 @@ permissions:
 
 jobs:
   release:
-    runs-on: windows-latest
+    # Linux keeps the executable bit of the published linux-x64 binary.
+    runs-on: ubuntu-latest
     if: ${{ github.event.workflow_run.conclusion == 'success' }}
 
     steps:
@@ -22,6 +23,7 @@ jobs:
         uses: actions/checkout@v7
         with:
           ref: ${{ github.event.workflow_run.head_sha }}
+          fetch-depth: 0
 
       - name: Extract version from SolutionInfo.cs
         id: version
@@ -59,15 +61,20 @@ jobs:
 
       - name: Publish
         if: steps.check.outputs.exists == 'false'
-        run: dotnet publish Converter/Converter.csproj -c Release -r win-x64 --self-contained true -o publish
+        run: |
+          dotnet publish Converter/Converter.csproj -c Release -r win-x64 --self-contained true -o publish/win-x64
+          dotnet publish Converter/Converter.csproj -c Release -r linux-x64 --self-contained true -o publish/linux-x64
 
-      - name: Create zip archive
+      - name: Create archives
         if: steps.check.outputs.exists == 'false'
-        shell: pwsh
-        run: Compress-Archive -Path publish\* -DestinationPath "SqlConverter-${{ steps.version.outputs.version }}-win-x64.zip"
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+        run: |
+          (cd publish/win-x64 && zip -qr "../../SqlConverter-$VERSION-win-x64.zip" .)
+          tar -czf "SqlConverter-$VERSION-linux-x64.tar.gz" -C publish/linux-x64 .
 
       - name: Build release notes from commits
-        if: steps.check_tag.outputs.exists == 'false'
+        if: steps.check.outputs.exists == 'false'
         shell: pwsh
         run: |
           # Commits since the last release tag (tags are fetched, checkout uses fetch-depth: 0)
@@ -90,4 +97,5 @@ jobs:
         if: steps.check.outputs.exists == 'false'
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-        run: gh release create "${{ steps.version.outputs.tag }}" "SqlConverter-${{ steps.version.outputs.version }}-win-x64.zip" --repo $env:GITHUB_REPOSITORY --title "SqlConverter ${{ steps.version.outputs.tag }}" --notes-file release-notes.md --target "${{ github.event.workflow_run.head_sha }}"
+        shell: pwsh
+        run: gh release create "${{ steps.version.outputs.tag }}" "SqlConverter-${{ steps.version.outputs.version }}-win-x64.zip" "SqlConverter-${{ steps.version.outputs.version }}-linux-x64.tar.gz" --repo $env:GITHUB_REPOSITORY --title "SqlConverter ${{ steps.version.outputs.tag }}" --notes-file release-notes.md --target "${{ github.event.workflow_run.head_sha }}"

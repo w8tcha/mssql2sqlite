@@ -1,0 +1,10 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Converter.MessageDialog"
+        Width="460" SizeToContent="Height" CanResize="False" ShowInTaskbar="False"
+        WindowStartupLocation="CenterOwner">
+  <StackPanel Margin="20" Spacing="20">
+    <SelectableTextBlock x:Name="lblText" TextWrapping="Wrap" />
+    <Button Content="OK" IsDefault="True" IsCancel="True" HorizontalAlignment="Right" Click="OK_Click" />
+  </StackPanel>
+</Window>

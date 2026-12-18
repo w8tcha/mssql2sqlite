@@ -4,7 +4,8 @@
 namespace Converter
 {
     using System;
-    using System.Windows.Forms;
+
+    using Avalonia;
 
     using log4net.Config;
 
@@ -14,13 +15,17 @@ namespace Converter
         /// The main entry point for the application.
         /// </summary>
         [STAThread]
-        private static void Main()
+        private static void Main(string[] args)
         {
             BasicConfigurator.Configure();
 
-            Application.EnableVisualStyles();
-            Application.SetCompatibleTextRenderingDefault(false);
-            Application.Run(new MainForm());
+            BuildAvaloniaApp().StartWithClassicDesktopLifetime(args);
         }
+
+        /// <summary>
+        /// Configures Avalonia. The XAML previewer also looks for this method.
+        /// </summary>
+        public static AppBuilder BuildAvaloniaApp() =>
+            AppBuilder.Configure<App>().UsePlatformDetect().WithInterFont().LogToTrace();
     }
 }

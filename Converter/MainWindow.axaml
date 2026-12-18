@@ -1,0 +1,51 @@
+<Window xmlns="https://github.com/avaloniaui"
+        xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+        x:Class="Converter.MainWindow"
+        Title="SQL Server To SQLite DB Converter"
+        Width="760" SizeToContent="Height" CanResize="False"
+        WindowStartupLocation="CenterScreen">
+  <StackPanel Margin="20" Spacing="12">
+    <Grid ColumnDefinitions="190,*,Auto" RowDefinitions="Auto,Auto,Auto,Auto,Auto"
+          ColumnSpacing="10" RowSpacing="10">
+      <TextBlock Text="SQL Server address:" VerticalAlignment="Center" />
+      <TextBox x:Name="txtSqlAddress" Grid.Column="1" TextChanged="Input_Changed" />
+      <Button x:Name="btnSet" Grid.Column="2" Content="Connect" Click="Set_Click"
+              HorizontalAlignment="Stretch" HorizontalContentAlignment="Center" />
+
+      <CheckBox x:Name="cbxIntegrated" Grid.Row="1" Content="Integrated security"
+                IsCheckedChanged="Integrated_Changed" />
+      <Grid x:Name="pnlCredentials" Grid.Row="1" Grid.Column="1"
+            ColumnDefinitions="Auto,*,Auto,*" ColumnSpacing="8">
+        <TextBlock Text="User:" VerticalAlignment="Center" />
+        <TextBox x:Name="txtUserDB" Grid.Column="1" />
+        <TextBlock Grid.Column="2" Text="Password:" VerticalAlignment="Center" />
+        <TextBox x:Name="txtPassDB" Grid.Column="3" PasswordChar="●" />
+      </Grid>
+
+      <CheckBox x:Name="cbxTrustCertificate" Grid.Row="2" Grid.Column="1"
+                Content="Trust server certificate (for self-signed certificates)" />
+
+      <TextBlock Grid.Row="3" Text="Select DB:" VerticalAlignment="Center" />
+      <ComboBox x:Name="cboDatabases" Grid.Row="3" Grid.Column="1" HorizontalAlignment="Stretch"
+                SelectionChanged="Databases_SelectionChanged" />
+
+      <TextBlock Grid.Row="4" Text="SQLite database file path:" VerticalAlignment="Center" />
+      <TextBox x:Name="txtSQLitePath" Grid.Row="4" Grid.Column="1" TextChanged="Input_Changed" />
+      <Button x:Name="btnBrowseSQLitePath" Grid.Row="4" Grid.Column="2" Content="Browse..."
+              Click="BrowseSQLitePath_Click" />
+    </Grid>
+
+    <StackPanel>
+      <CheckBox x:Name="cbxTriggers" Content="Create triggers enforcing foreign keys" />
+      <CheckBox x:Name="cbxCreateViews" Content="Try to create views (works only in simple cases)" />
+    </StackPanel>
+
+    <TextBlock x:Name="lblMessage" MinHeight="20" TextTrimming="CharacterEllipsis" />
+    <ProgressBar x:Name="pbrProgress" Maximum="100" Height="8" />
+
+    <StackPanel Orientation="Horizontal" HorizontalAlignment="Right" Spacing="10">
+      <Button x:Name="btnCancel" Content="Cancel" Click="Cancel_Click" />
+      <Button x:Name="btnStart" Classes="accent" Content="Start conversion" Click="Start_Click" />
+    </StackPanel>
+  </StackPanel>
+</Window>

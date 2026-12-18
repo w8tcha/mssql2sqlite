@@ -29,6 +29,11 @@ namespace DbAccess
         public static bool IsActive { get; private set; }
 
         /// <summary>
+        /// Gets a value indicating whether the current or last conversion was cancelled.
+        /// </summary>
+        public static bool IsCancelled => _cancelled;
+
+        /// <summary>
         /// Cancels the conversion.
         /// </summary>
         public static void CancelConversion()
@@ -43,7 +48,6 @@ namespace DbAccess
         /// </summary>
         /// <param name="sqlServerConnString">The connection string to the SQL Server database.</param>
         /// <param name="sqlitePath">The path to the SQLite database file that needs to get created.</param>
-        /// <param name="password">The password to use or NULL if no password should be used to encrypt the DB</param>
         /// <param name="handler">A handler delegate for progress notifications.</param>
         /// <param name="selectionHandler">The selection handler that allows the user to select which
         /// tables to convert</param>
@@ -52,7 +56,6 @@ namespace DbAccess
         public static void ConvertSqlServerToSQLiteDatabase(
             string sqlServerConnString,
             string sqlitePath,
-            string password,
             SqlConversionHandler handler,
             SqlTableSelectionHandler selectionHandler,
             FailedViewDefinitionHandler viewFailureHandler,
@@ -67,7 +70,7 @@ namespace DbAccess
                     try
                     {
                         IsActive = true;
-                        ConvertSqlServerDatabaseToSQLiteFile(sqlServerConnString, sqlitePath, password, handler, selectionHandler, viewFailureHandler, createTriggers, createViews);
+                        ConvertSqlServerDatabaseToSQLiteFile(sqlServerConnString, sqlitePath, handler, selectionHandler, viewFailureHandler, createTriggers, createViews);
                         IsActive = false;
                         handler(true, true, 100, "Finished converting database");
                     }
@@ -87,38 +90,37 @@ namespace DbAccess
         /// </summary>
         /// <param name="sqlConnString">The SQL Server connection string</param>
         /// <param name="sqlitePath">The path to the generated SQLite database file</param>
-        /// <param name="password">The password to use or NULL if no password should be used to encrypt the DB</param>
         /// <param name="handler">A handler to handle progress notifications.</param>
         /// <param name="selectionHandler">The selection handler which allows the user to select which tables to 
         /// convert.</param>
         private static void ConvertSqlServerDatabaseToSQLiteFile(
             string sqlConnString,
             string sqlitePath,
-            string password,
             SqlConversionHandler handler,
             SqlTableSelectionHandler selectionHandler,
             FailedViewDefinitionHandler viewFailureHandler,
             bool createTriggers, bool createViews)
         {
-            // Delete the target file if it exists already.
+            // Read the schema of the SQL Server database into a memory structure
+            var ds = ReadSqlServerSchema(sqlConnString, handler, selectionHandler);
+
+            // Delete the target file if it exists already. This is done after the table selection, so that
+            // cancelling it leaves an existing file untouched.
             if (File.Exists(sqlitePath))
             {
                 File.Delete(sqlitePath);
             }
 
-            // Read the schema of the SQL Server database into a memory structure
-            var ds = ReadSqlServerSchema(sqlConnString, handler, selectionHandler);
-
             // Create the SQLite database and apply the schema
-            CreateSQLiteDatabase(sqlitePath, ds, password, handler, viewFailureHandler, createViews);
+            CreateSQLiteDatabase(sqlitePath, ds, handler, viewFailureHandler, createViews);
 
             // Copy all rows from SQL Server tables to the newly created SQLite database
-            CopySqlServerRowsToSQLiteDB(sqlConnString, sqlitePath, ds.Tables, password, handler);
+            CopySqlServerRowsToSQLiteDB(sqlConnString, sqlitePath, ds.Tables, handler);
 
             // Add triggers based on foreign key constraints
             if (createTriggers)
             {
-                AddTriggersForForeignKeys(sqlitePath, ds.Tables, password);
+                AddTriggersForForeignKeys(sqlitePath, ds.Tables);
             }
         }
 
@@ -128,13 +130,11 @@ namespace DbAccess
         /// <param name="sqlConnString">The SQL Server connection string</param>
         /// <param name="sqlitePath">The path to the SQLite database file.</param>
         /// <param name="schema">The schema of the SQL Server database.</param>
-        /// <param name="password">The password to use for encrypting the file</param>
         /// <param name="handler">A handler to handle progress notifications.</param>
         private static void CopySqlServerRowsToSQLiteDB(
             string sqlConnString,
             string sqlitePath,
             List<TableSchema> schema,
-            string password,
             SqlConversionHandler handler)
         {
             CheckCancelled();
@@ -146,7 +146,7 @@ namespace DbAccess
             ssconn.Open();
 
             // Connect to the SQLite database next
-            var sqliteConnString = CreateSQLiteConnectionString(sqlitePath, password);
+            var sqliteConnString = CreateSQLiteConnectionString(sqlitePath);
             using var sqconn = new SQLiteConnection(sqliteConnString);
             sqconn.Open();
 
@@ -160,7 +160,7 @@ namespace DbAccess
                     var query = new SqlCommand(tableQuery, ssconn);
                     using (var reader = query.ExecuteReader())
                     {
-                        var insert = BuildSQLiteInsert(schema[i]);
+                        using var insert = BuildSQLiteInsert(schema[i]);
                         var counter = 0;
                         while (reader.Read())
                         {
@@ -514,12 +514,10 @@ namespace DbAccess
         /// </summary>
         /// <param name="sqlitePath">The path to the generated DB file.</param>
         /// <param name="schema">The schema of the SQL server database.</param>
-        /// <param name="password">The password to use for encrypting the DB or null if non is needed.</param>
         /// <param name="handler">A handle for progress notifications.</param>
         private static void CreateSQLiteDatabase(
             string sqlitePath,
             DatabaseSchema schema,
-            string password,
             SqlConversionHandler handler,
             FailedViewDefinitionHandler viewFailureHandler, bool createViews)
         {
@@ -531,7 +529,7 @@ namespace DbAccess
             _log.DebugFormat("SQLite file was created successfully at [{0}]", sqlitePath);
 
             // Connect to the newly created database
-            var sqliteConnString = CreateSQLiteConnectionString(sqlitePath, password);
+            var sqliteConnString = CreateSQLiteConnectionString(sqlitePath);
             using (var conn = new SQLiteConnection(sqliteConnString))
             {
                 conn.Open();
@@ -587,7 +585,7 @@ namespace DbAccess
             var tx = conn.BeginTransaction();
             try
             {
-                var cmd = new SQLiteCommand(stmt, conn, tx);
+                using var cmd = new SQLiteCommand(stmt, conn, tx);
                 cmd.ExecuteNonQuery();
 
                 tx.Commit();
@@ -630,7 +628,7 @@ namespace DbAccess
             _log.InfoFormat("\n\n{0}\n\n", stmt);
 
             // Execute the query in order to actually create the table.
-            var cmd = new SQLiteCommand(stmt, conn);
+            using var cmd = new SQLiteCommand(stmt, conn);
             cmd.ExecuteNonQuery();
         }
 
@@ -898,10 +896,16 @@ namespace DbAccess
             _log.Debug("finished parsing all tables in SQL Server schema");
 
             // Allow the user a chance to select which tables to convert
-            var updated = selectionHandler?.Invoke(tables);
-            if (updated != null)
-                tables = updated;
-            // if
+            if (selectionHandler != null)
+            {
+                tables = selectionHandler(tables);
+                if (tables == null)
+                {
+                    CancelConversion();
+                }
+
+                CheckCancelled();
+            }
 
             var removedbo = RemoveDboRx();
 
@@ -1304,17 +1308,12 @@ namespace DbAccess
         /// </summary>
         /// <param name="sqlitePath">The path to the SQLite database file.</param>
         /// <returns>SQLite connection string</returns>
-        private static string CreateSQLiteConnectionString(string sqlitePath, string password)
+        private static string CreateSQLiteConnectionString(string sqlitePath)
         {
             var builder = new SQLiteConnectionStringBuilder
                               {
                                   DataSource = sqlitePath
                               };
-            if (password != null)
-            {
-                builder.Password = password;
-            }
-
             builder.PageSize = 4096;
             builder.UseUTF16Encoding = true;
             var connstring = builder.ConnectionString;
@@ -1324,11 +1323,10 @@ namespace DbAccess
 
         private static void AddTriggersForForeignKeys(
             string sqlitePath,
-            IEnumerable<TableSchema> schema,
-            string password)
+            IEnumerable<TableSchema> schema)
         {
             // Connect to the newly created database
-            var sqliteConnString = CreateSQLiteConnectionString(sqlitePath, password);
+            var sqliteConnString = CreateSQLiteConnectionString(sqlitePath);
             using (var conn = new SQLiteConnection(sqliteConnString))
             {
                 conn.Open();
@@ -1346,8 +1344,9 @@ namespace DbAccess
         private static void AddTableTriggers(SQLiteConnection conn, TableSchema dt)
         {
             var triggers = TriggerBuilder.GetForeignKeyTriggers(dt);
-            foreach (var cmd in triggers.Select(trigger => new SQLiteCommand(WriteTriggerSchema(trigger), conn)))
+            foreach (var trigger in triggers)
             {
+                using var cmd = new SQLiteCommand(WriteTriggerSchema(trigger), conn);
                 cmd.ExecuteNonQuery();
             }
         }
