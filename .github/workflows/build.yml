@@ -21,3 +21,29 @@ jobs:
           dotnet-version: ${{ matrix.dotnet-version }}
       - name: Build
         run: dotnet build SqlConverter.slnx
+
+  test:
+
+    runs-on: ubuntu-latest
+    env:
+      # Only used for the temporary SQL Server of this job.
+      MSSQL_PASSWORD: Test-only-Passw0rd
+    services:
+      mssql:
+        image: mcr.microsoft.com/mssql/server:2025-latest
+        env:
+          ACCEPT_EULA: Y
+          MSSQL_SA_PASSWORD: Test-only-Passw0rd
+        ports:
+          - 1433:1433
+
+    steps:
+      - uses: actions/checkout@v7
+      - name: Setup .NET SDK
+        uses: actions/setup-dotnet@v6
+        with:
+          dotnet-version: '11.0.x'
+      - name: Test
+        env:
+          MSSQL_TEST_CONNECTION: Data Source=localhost;User ID=sa;Password=${{ env.MSSQL_PASSWORD }};TrustServerCertificate=True
+        run: dotnet test --project Tests/Tests.csproj

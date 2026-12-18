@@ -8,6 +8,7 @@ namespace DbAccess
     using System.Collections.Generic;
     using System.Data;
     using System.Data.SQLite;
+    using System.Globalization;
     using System.IO;
     using System.Text;
     using System.Text.RegularExpressions;
@@ -101,26 +102,51 @@ namespace DbAccess
             FailedViewDefinitionHandler viewFailureHandler,
             bool createTriggers, bool createViews)
         {
+            // Fail early instead of after copying everything if an existing target file cannot be replaced.
+            if (File.Exists(sqlitePath))
+            {
+                using var target = new FileStream(sqlitePath, FileMode.Open, FileAccess.ReadWrite, FileShare.None);
+            }
+
             // Read the schema of the SQL Server database into a memory structure
             var ds = ReadSqlServerSchema(sqlConnString, handler, selectionHandler);
 
-            // Delete the target file if it exists already. This is done after the table selection, so that
-            // cancelling it leaves an existing file untouched.
-            if (File.Exists(sqlitePath))
+            // Work on a temporary file, so that a failed or cancelled conversion neither damages an
+            // existing target file nor leaves an incomplete one behind.
+            var tempPath = $"{sqlitePath}.{Guid.NewGuid():N}.tmp";
+            try
             {
-                File.Delete(sqlitePath);
+                // Create the SQLite database and apply the schema
+                CreateSQLiteDatabase(tempPath, ds, handler, viewFailureHandler, createViews);
+
+                // Copy all rows from SQL Server tables to the newly created SQLite database
+                CopySqlServerRowsToSQLiteDB(sqlConnString, tempPath, ds.Tables, handler);
+
+                // Add triggers based on foreign key constraints
+                if (createTriggers)
+                {
+                    AddTriggersForForeignKeys(tempPath, ds.Tables);
+                }
+
+                File.Move(tempPath, sqlitePath, true);
             }
-
-            // Create the SQLite database and apply the schema
-            CreateSQLiteDatabase(sqlitePath, ds, handler, viewFailureHandler, createViews);
-
-            // Copy all rows from SQL Server tables to the newly created SQLite database
-            CopySqlServerRowsToSQLiteDB(sqlConnString, sqlitePath, ds.Tables, handler);
-
-            // Add triggers based on foreign key constraints
-            if (createTriggers)
+            catch (Exception)
             {
-                AddTriggersForForeignKeys(sqlitePath, ds.Tables);
+                DeleteTemporaryFile(tempPath);
+                throw;
+            }
+        }
+
+        private static void DeleteTemporaryFile(string path)
+        {
+            try
+            {
+                File.Delete(path);
+            }
+            catch (Exception ex)
+            {
+                // Do not hide the error that made the conversion fail.
+                _log.Warn($"Failed to delete the temporary file [{path}]", ex);
             }
         }
 
@@ -166,14 +192,11 @@ namespace DbAccess
                         {
                             insert.Connection = sqconn;
                             insert.Transaction = tx;
-                            var pnames = new List<string>();
                             for (var j = 0; j < schema[i].Columns.Count; j++)
                             {
-                                var pname = $"@{GetNormalizedName(schema[i].Columns[j].ColumnName, pnames)}";
-                                insert.Parameters[pname].Value = CastValueForColumn(
+                                insert.Parameters[j].Value = CastValueForColumn(
                                     reader[j],
                                     schema[i].Columns[j]);
-                                pnames.Add(pname);
                             }
 
                             insert.ExecuteNonQuery();
@@ -205,9 +228,24 @@ namespace DbAccess
                 }
                 catch (Exception)
                 {
-                    tx.Rollback();
+                    RollbackAfterError(tx);
                     throw;
                 }
+            }
+        }
+
+        /// <summary>
+        /// Rolls back without hiding the original error, as SQLite may have ended the transaction already.
+        /// </summary>
+        private static void RollbackAfterError(SQLiteTransaction tx)
+        {
+            try
+            {
+                tx.Rollback();
+            }
+            catch (Exception ex)
+            {
+                _log.Warn("Failed to roll back the transaction", ex);
             }
         }
 
@@ -296,8 +334,14 @@ namespace DbAccess
                     break;
 
                 case DbType.String:
-                    if (val is Guid guid)
-                        return guid.ToString();
+                    switch (val)
+                    {
+                        case Guid guid:
+                            return guid.ToString();
+                        case TimeSpan time:
+                            return time.ToString("c", CultureInfo.InvariantCulture);
+                    }
+
                     break;
 
                 case DbType.Guid:
@@ -375,10 +419,10 @@ namespace DbAccess
 
             sb.Append(") VALUES (");
 
-            var pnames = new List<string>();
             for (var i = 0; i < ts.Columns.Count; i++)
             {
-                var pname = $"@{GetNormalizedName(ts.Columns[i].ColumnName, pnames)}";
+                // Column names may be equal after removing the characters that a parameter name cannot contain.
+                var pname = $"@p{i}";
                 sb.Append(pname);
                 if (i < ts.Columns.Count - 1)
                     sb.Append(", ");
@@ -386,9 +430,6 @@ namespace DbAccess
                 var dbType = GetDbTypeOfColumn(ts.Columns[i]);
                 var prm = new SQLiteParameter(pname, dbType, ts.Columns[i].ColumnName);
                 res.Parameters.Add(prm);
-
-                // Remember the parameter name in order to avoid duplicates
-                pnames.Add(pname);
             }
  // for
 
@@ -396,38 +437,6 @@ namespace DbAccess
             res.CommandText = sb.ToString();
             res.CommandType = CommandType.Text;
             return res;
-        }
-
-        /// <summary>
-        /// Used in order to avoid breaking naming rules (e.g., when a table has
-        /// a name in SQL Server that cannot be used as a basis for a matching index
-        /// name in SQLite).
-        /// </summary>
-        /// <param name="str">The name to change if necessary</param>
-        /// <param name="names">Used to avoid duplicate names</param>
-        /// <returns>A normalized name</returns>
-        private static string GetNormalizedName(string str, List<string> names)
-        {
-            while (true)
-            {
-                var sb = new StringBuilder();
-                foreach (var t in str)
-                {
-                    if (char.IsLetterOrDigit(t) || t == '_')
-                        sb.Append(t);
-                    else
-                        sb.Append('_');
-                }
-
-                // Avoid returning duplicate name
-                if (names.Contains(sb.ToString()))
-                {
-                    str = $"{sb}_";
-                    continue;
-                }
-
-                return sb.ToString();
-            }
         }
 
         /// <summary>
@@ -453,6 +462,7 @@ namespace DbAccess
                 case "varchar":
                 case "text":
                 case "ntext":
+                case "time":
                     return DbType.String;
                 case "float":
                     return DbType.Double;
@@ -466,7 +476,6 @@ namespace DbAccess
                 case "datetime":
                 case "datetime2":
                 case "date":
-                case "time":
                     return DbType.DateTime;
                 case "nchar":
                 case "char":
@@ -754,7 +763,9 @@ namespace DbAccess
             // Special treatment for IDENTITY columns
             if (col.IsIdentity)
             {
-                if (ts.PrimaryKey.Count == 1 && (col.ColumnType == "tinyint" || col.ColumnType == "int"
+                var isPrimaryKey = ts.PrimaryKey.Count == 1
+                                   && ts.PrimaryKey[0].Equals(col.ColumnName, StringComparison.OrdinalIgnoreCase);
+                if (isPrimaryKey && (col.ColumnType == "tinyint" || col.ColumnType == "int"
                                                                              || col.ColumnType == "smallint"
                                                                              || col.ColumnType == "bigint"
                                                                              || col.ColumnType == "integer"))
@@ -813,7 +824,11 @@ namespace DbAccess
         /// <returns></returns>
         private static bool IsValidDefaultValue(string value)
         {
-            return IsSingleQuoted(value) || double.TryParse(value, out _);
+            return IsSingleQuoted(value) || double.TryParse(
+                       value,
+                       NumberStyles.Float,
+                       CultureInfo.InvariantCulture,
+                       out _);
         }
 
         private static bool IsSingleQuoted(string value)
@@ -905,6 +920,7 @@ namespace DbAccess
                 }
 
                 CheckCancelled();
+                RemoveForeignKeysToMissingTables(tables);
             }
 
             var removedbo = RemoveDboRx();
@@ -948,6 +964,28 @@ namespace DbAccess
 
             var ds = new DatabaseSchema {Tables = tables, Views = views};
             return ds;
+        }
+
+        /// <summary>
+        /// Removes the foreign keys that reference tables which are not converted. SQLite rejects any change
+        /// of a table with such a foreign key.
+        /// </summary>
+        private static void RemoveForeignKeysToMissingTables(List<TableSchema> tables)
+        {
+            var names = tables.Select(table => table.TableName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            foreach (var table in tables)
+            {
+                foreach (var key in table.ForeignKeys.Where(key => !names.Contains(key.ForeignTableName)))
+                {
+                    _log.WarnFormat(
+                        "removed foreign key [{0}].[{1}], because table [{2}] is not converted",
+                        table.TableName,
+                        key.ColumnName,
+                        key.ForeignTableName);
+                }
+
+                table.ForeignKeys.RemoveAll(key => !names.Contains(key.ForeignTableName));
+            }
         }
 
         /// <summary>
@@ -1015,7 +1053,6 @@ namespace DbAccess
                         case "smalldatetime":
                         case "date":
                         case "datetime2":
-                        case "time":
                             dataType = "datetime";
                             break;
                         case "decimal":
@@ -1316,6 +1353,9 @@ namespace DbAccess
                               };
             builder.PageSize = 4096;
             builder.UseUTF16Encoding = true;
+
+            // Tables are copied in any order, so child rows may be added before their parent rows.
+            builder.ForeignKeys = false;
             var connstring = builder.ConnectionString;
 
             return connstring;

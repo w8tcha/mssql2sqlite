@@ -85,11 +85,11 @@ namespace Converter
 
         private async void Set_Click(object sender, RoutedEventArgs e)
         {
-            var connectionString = this.GetConnectionString("master");
             this.SetBusy(true);
             this.btnCancel.IsVisible = false; // Only a conversion can be cancelled.
             try
             {
+                var connectionString = this.GetConnectionString("master");
                 var databases = await Task.Run(() => ReadDatabaseNames(connectionString));
 
                 this.cboDatabases.ItemsSource = databases;
@@ -124,9 +124,18 @@ namespace Converter
             SqlServerToSQLite.CancelConversion();
         }
 
-        private void Start_Click(object sender, RoutedEventArgs e)
+        private async void Start_Click(object sender, RoutedEventArgs e)
         {
-            var connectionString = this.GetConnectionString((string)this.cboDatabases.SelectedItem);
+            string connectionString;
+            try
+            {
+                connectionString = this.GetConnectionString((string)this.cboDatabases.SelectedItem);
+            }
+            catch (ArgumentException ex)
+            {
+                await MessageDialog.Show(this, "Invalid Connection Settings", ex.Message);
+                return;
+            }
 
             this.SetBusy(true);
 
@@ -223,18 +232,14 @@ namespace Converter
             this.pnlCredentials.IsEnabled = idle;
         }
 
-        private string GetConnectionString(string db)
-        {
-            var server = $"Data Source={TextOf(this.txtSqlAddress)};Initial Catalog={db.Trim()};";
-            if (this.cbxTrustCertificate.IsChecked == true)
-            {
-                server += "TrustServerCertificate=True;";
-            }
-
-            return this.cbxIntegrated.IsChecked == true
-                       ? $"{server}Integrated Security=SSPI;"
-                       : $"{server}User ID={TextOf(this.txtUserDB)};Password={TextOf(this.txtPassDB)}";
-        }
+        private string GetConnectionString(string db) =>
+            ConnectionStrings.Create(
+                TextOf(this.txtSqlAddress),
+                db,
+                this.cbxIntegrated.IsChecked == true,
+                TextOf(this.txtUserDB),
+                this.txtPassDB.Text ?? string.Empty,
+                this.cbxTrustCertificate.IsChecked == true);
 
         private static string TextOf(TextBox box) => box.Text?.Trim() ?? string.Empty;
     }
