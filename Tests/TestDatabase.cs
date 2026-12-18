@@ -38,6 +38,11 @@ namespace Tests
 
         public string SqlitePath => Path.Combine(this._directory.FullName, "result.db");
 
+        /// <summary>
+        /// Gets the message that the user sees at the end of the conversion.
+        /// </summary>
+        public string Message { get; private set; }
+
         public IEnumerable<string> Files => this._directory.GetFiles().Select(file => file.Name);
 
         private string ConnectionString =>
@@ -46,7 +51,15 @@ namespace Tests
         /// <summary>
         /// Converts the database and returns NULL on success or else the error message.
         /// </summary>
-        public string Convert(bool triggers = false, Func<TableSchema, bool> include = null, Action<string> progress = null)
+        /// <param name="triggers">Whether to create triggers.</param>
+        /// <param name="include">Selects the tables to convert.</param>
+        /// <param name="progress">Is called with each progress message.</param>
+        /// <param name="views">Corrects the failed views. Views are only converted if this is not NULL.</param>
+        public string Convert(
+            bool triggers = false,
+            Func<TableSchema, bool> include = null,
+            Action<string> progress = null,
+            Func<ViewSchema, string> views = null)
         {
             using var finished = new ManualResetEventSlim();
             string error = null;
@@ -62,12 +75,13 @@ namespace Tests
                     }
 
                     error = success ? null : message;
+                    this.Message = message;
                     finished.Set();
                 },
                 tables => tables.Where(include ?? (_ => true)).ToList(),
-                _ => null,
+                view => views?.Invoke(view),
                 triggers,
-                false);
+                views != null);
 
             Assert.True(finished.Wait(TimeSpan.FromMinutes(2)), "The conversion did not finish");
             return error;
@@ -78,7 +92,8 @@ namespace Tests
             using var conn = new SQLiteConnection($"Data Source={this.SqlitePath};Foreign Keys={foreignKeys}");
             conn.Open();
             using var cmd = new SQLiteCommand(sql, conn);
-            return cmd.ExecuteScalar();
+            var result = cmd.ExecuteScalar();
+            return result is DBNull ? null : result;
         }
 
         public void Dispose()

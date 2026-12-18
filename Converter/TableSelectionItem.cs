@@ -15,7 +15,7 @@ namespace Converter
 
         public TableSchema Table { get; } = table;
 
-        public string Name => this.Table.TableName;
+        public string Name => this.Table.DisplayName;
 
         public bool Include
         {

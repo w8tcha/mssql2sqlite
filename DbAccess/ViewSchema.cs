@@ -14,5 +14,14 @@ namespace DbAccess
         /// Contains the view SQL statement
         /// </summary>
         public string ViewSQL { get; set; }
+
+        /// <summary>
+        /// Gets or sets the reason why the view could not be created.
+        /// </summary>
+        public string Error { get; set; }
+
+        internal string SqliteName { get; set; }
+
+        internal bool JoinsTextWithPlus { get; set; }
     }
 }

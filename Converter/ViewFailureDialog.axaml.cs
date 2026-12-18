@@ -20,6 +20,7 @@ namespace Converter
         {
             this.Title = $"SQL Error: {view.ViewName}";
             this.txtSQL.Text = view.ViewSQL;
+            this.lblError.Text = view.Error;
         }
 
         private void OK_Click(object sender, RoutedEventArgs e)

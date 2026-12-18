@@ -8,6 +8,7 @@ namespace DbAccess
     using System.Collections.Generic;
     using System.Data;
     using System.Data.SQLite;
+    using System.Data.SqlTypes;
     using System.Globalization;
     using System.IO;
     using System.Text;
@@ -71,9 +72,10 @@ namespace DbAccess
                     try
                     {
                         IsActive = true;
+                        _warnings.Clear();
                         ConvertSqlServerDatabaseToSQLiteFile(sqlServerConnString, sqlitePath, handler, selectionHandler, viewFailureHandler, createTriggers, createViews);
                         IsActive = false;
-                        handler(true, true, 100, "Finished converting database");
+                        handler(true, true, 100, BuildFinishedMessage());
                     }
                     catch (Exception ex)
                     {
@@ -109,7 +111,7 @@ namespace DbAccess
             }
 
             // Read the schema of the SQL Server database into a memory structure
-            var ds = ReadSqlServerSchema(sqlConnString, handler, selectionHandler);
+            var ds = ReadSqlServerSchema(sqlConnString, handler, selectionHandler, createViews);
 
             // Work on a temporary file, so that a failed or cancelled conversion neither damages an
             // existing target file nor leaves an incomplete one behind.
@@ -135,6 +137,37 @@ namespace DbAccess
                 DeleteTemporaryFile(tempPath);
                 throw;
             }
+        }
+
+        /// <summary>
+        /// Remembers something that could not be converted exactly, in order to tell the user at the end.
+        /// </summary>
+        private static void Warn(string message)
+        {
+            if (_warnings.Contains(message))
+            {
+                return;
+            }
+
+            _warnings.Add(message);
+            _log.Warn(message);
+        }
+
+        private static string BuildFinishedMessage()
+        {
+            const int MaxWarnings = 10;
+            if (_warnings.Count == 0)
+            {
+                return "Finished converting database";
+            }
+
+            var lines = _warnings.Take(MaxWarnings).Select(warning => $"- {warning}").ToList();
+            if (_warnings.Count > MaxWarnings)
+            {
+                lines.Add($"- {_warnings.Count - MaxWarnings} more, see Logs/converter.log");
+            }
+
+            return $"Finished converting database, but not everything could be converted exactly:\n\n{string.Join("\n", lines)}";
         }
 
         private static void DeleteTemporaryFile(string path)
@@ -194,9 +227,7 @@ namespace DbAccess
                             insert.Transaction = tx;
                             for (var j = 0; j < schema[i].Columns.Count; j++)
                             {
-                                insert.Parameters[j].Value = CastValueForColumn(
-                                    reader[j],
-                                    schema[i].Columns[j]);
+                                insert.Parameters[j].Value = ReadValue(reader, j, schema[i]);
                             }
 
                             insert.ExecuteNonQuery();
@@ -248,6 +279,72 @@ namespace DbAccess
                 _log.Warn("Failed to roll back the transaction", ex);
             }
         }
+
+        /// <summary>
+        /// Reads a value in the form in which it is stored in the SQLite database.
+        /// </summary>
+        private static object ReadValue(SqlDataReader reader, int index, TableSchema table)
+        {
+            var column = table.Columns[index];
+            if (reader.IsDBNull(index) || GetDbTypeOfColumn(column) != DbType.Object)
+            {
+                return CastValueForColumn(reader[index], column);
+            }
+
+            // System.Decimal cannot hold all decimal values of SQL Server.
+            switch (reader.GetSqlValue(index))
+            {
+                case SqlDecimal value:
+                    return ConvertDecimal(value, table, column);
+                case SqlMoney value:
+                    return ConvertDecimal(new SqlDecimal(value.Value), table, column);
+            }
+
+            return reader[index] switch
+                {
+                    TimeSpan time => FormatTime(time),
+                    DateTimeOffset date => FormatDateTimeOffset(date),
+                    var value => value
+                };
+        }
+
+        /// <summary>
+        /// SQLite has integers with 64 bits and floating point numbers, but no exact decimal type.
+        /// </summary>
+        private static object ConvertDecimal(SqlDecimal value, TableSchema table, ColumnSchema column)
+        {
+            var text = value.ToString();
+            var number = double.Parse(text, NumberStyles.Float, CultureInfo.InvariantCulture);
+            try
+            {
+                var exact = value.Value;
+                if (decimal.Truncate(exact) == exact && exact is >= long.MinValue and <= long.MaxValue)
+                {
+                    return (long) exact;
+                }
+
+                if (decimal.TryParse(
+                        number.ToString("R", CultureInfo.InvariantCulture),
+                        NumberStyles.Float,
+                        CultureInfo.InvariantCulture,
+                        out var restored) && restored == exact)
+                {
+                    return number;
+                }
+            }
+            catch (OverflowException)
+            {
+                // Too many digits to check, and also for a floating point number.
+            }
+
+            Warn($"Values in {table.DisplayName}.{column.ColumnName} were rounded to about 16 digits");
+            return number;
+        }
+
+        private static string FormatTime(TimeSpan time) => time.ToString("c", CultureInfo.InvariantCulture);
+
+        private static string FormatDateTimeOffset(DateTimeOffset date) =>
+            date.ToString("yyyy-MM-dd HH:mm:ss.FFFFFFFzzz", CultureInfo.InvariantCulture);
 
         /// <summary>
         /// Used in order to adjust the value received from SQL Server for the SQLite database.
@@ -339,7 +436,9 @@ namespace DbAccess
                         case Guid guid:
                             return guid.ToString();
                         case TimeSpan time:
-                            return time.ToString("c", CultureInfo.InvariantCulture);
+                            return FormatTime(time);
+                        case DateTimeOffset date:
+                            return FormatDateTimeOffset(date);
                     }
 
                     break;
@@ -409,10 +508,10 @@ namespace DbAccess
             var res = new SQLiteCommand();
 
             var sb = new StringBuilder();
-            sb.Append($"INSERT INTO [{ts.TableName}] (");
+            sb.Append($"INSERT INTO {Names.QuoteSqlite(ts.SqliteName)} (");
             for (var i = 0; i < ts.Columns.Count; i++)
             {
-                sb.Append($"[{ts.Columns[i].ColumnName}]");
+                sb.Append(Names.QuoteSqlite(ts.Columns[i].ColumnName));
                 if (i < ts.Columns.Count - 1)
                     sb.Append(", ");
             }
@@ -463,6 +562,7 @@ namespace DbAccess
                 case "text":
                 case "ntext":
                 case "time":
+                case "datetimeoffset":
                     return DbType.String;
                 case "float":
                     return DbType.Double;
@@ -471,7 +571,7 @@ namespace DbAccess
                 case "blob":
                     return DbType.Binary;
                 case "numeric":
-                    return DbType.Double;
+                    return DbType.Object; // Integers or floating point numbers, see ConvertDecimal
                 case "timestamp":
                 case "datetime":
                 case "datetime2":
@@ -507,14 +607,14 @@ namespace DbAccess
             sb.Append("SELECT ");
             for (var i = 0; i < ts.Columns.Count; i++)
             {
-                sb.Append($"[{ts.Columns[i].ColumnName}]");
+                sb.Append(Names.QuoteSqlServer(ts.Columns[i].ColumnName));
                 if (i < ts.Columns.Count - 1)
                 {
                     sb.Append(", ");
                 }
             }
 
-            sb.Append($" FROM {ts.TableSchemaName}.[{ts.TableName}]");
+            sb.Append($" FROM {Names.QuoteSqlServer(ts.TableSchemaName)}.{Names.QuoteSqlServer(ts.TableName)}");
             return sb.ToString();
         }
 
@@ -564,16 +664,43 @@ namespace DbAccess
                 count = 0;
                 if (createViews)
                 {
+                    // Views may use other views, so create all of them before checking any.
+                    var created = new List<ViewSchema>();
                     foreach (var vs in schema.Views)
                     {
-                        AddSQLiteView(conn, vs, viewFailureHandler);
+                        CheckCancelled();
+                        var error = TryCreateView(conn, vs, false);
+                        if (error != null && !AskForView(conn, vs, error, false, viewFailureHandler))
+                        {
+                            continue;
+                        }
+
+                        created.Add(vs);
+                    }
+
+                    foreach (var vs in created)
+                    {
+                        CheckCancelled();
+                        var error = CheckView(conn, vs);
+                        if (error == null && vs.JoinsTextWithPlus)
+                        {
+                            error = ViewConverter.ConcatenationError;
+                        }
+
+                        if (error != null)
+                        {
+                            Execute(conn, $"DROP VIEW {Names.QuoteSqlite(vs.SqliteName)}");
+                            if (!AskForView(conn, vs, error, true, viewFailureHandler))
+                            {
+                                continue;
+                            }
+                        }
 
                         count++;
-                        CheckCancelled();
                         handler(
                             false,
                             true,
-                            50 + (int)(count * 50.0 / schema.Views.Count),
+                            50 + (int)(count * 50.0 / created.Count),
                             $"Added view {vs.ViewName} to the SQLite database");
 
                         _log.DebugFormat("added schema for SQLite view [{0}]", vs.ViewName);
@@ -584,44 +711,98 @@ namespace DbAccess
             _log.Debug("finished adding all table/view schemas for SQLite database");
         }
 
-        private static void AddSQLiteView(SQLiteConnection conn, ViewSchema vs, FailedViewDefinitionHandler handler)
+        /// <summary>
+        /// Lets the user correct the definition of a view until it can be created.
+        /// </summary>
+        /// <returns>False if the user discarded the view.</returns>
+        private static bool AskForView(
+            SQLiteConnection conn,
+            ViewSchema vs,
+            string error,
+            bool check,
+            FailedViewDefinitionHandler handler)
         {
-            // Prepare a CREATE VIEW DDL statement
-            var stmt = vs.ViewSQL;
-            _log.InfoFormat("\n\n{0}\n\n", stmt);
+            while (error != null)
+            {
+                var sql = handler?.Invoke(
+                    new ViewSchema { ViewName = vs.ViewName, ViewSQL = vs.ViewSQL, Error = error });
+                CheckCancelled();
+                if (sql == null)
+                {
+                    Warn($"View {vs.ViewName} was not converted: {error.ReplaceLineEndings(" ")}");
+                    return false;
+                }
 
-            // Execute the query in order to actually create the view.
-            var tx = conn.BeginTransaction();
+                // The user has seen the definition, so do not warn about it again.
+                vs.ViewSQL = sql;
+                vs.JoinsTextWithPlus = false;
+                error = TryCreateView(conn, vs, check);
+            }
+
+            return true;
+        }
+
+        /// <returns>The error message, or NULL if the view was created.</returns>
+        private static string TryCreateView(SQLiteConnection conn, ViewSchema vs, bool check)
+        {
+            _log.InfoFormat("\n\n{0}\n\n", vs.ViewSQL);
+
+            using var tx = conn.BeginTransaction();
+            string error;
             try
             {
-                using var cmd = new SQLiteCommand(stmt, conn, tx);
-                cmd.ExecuteNonQuery();
+                Execute(conn, vs.ViewSQL);
 
+                // The definition may contain another name, for example if the view was renamed.
+                using var cmd = new SQLiteCommand(
+                    "SELECT name FROM sqlite_master WHERE type = 'view' ORDER BY rowid DESC LIMIT 1",
+                    conn);
+                vs.SqliteName = (string) cmd.ExecuteScalar();
+                error = vs.SqliteName == null ? "The definition does not create a view" : null;
+                if (error == null && check)
+                {
+                    error = CheckView(conn, vs);
+                }
+            }
+            catch (SQLiteException ex)
+            {
+                error = ex.Message;
+            }
+
+            if (error == null)
+            {
                 tx.Commit();
             }
-            catch (SQLiteException)
+            else
             {
-                tx.Rollback();
-
-                if (handler != null)
-                {
-                    var updated = new ViewSchema {ViewName = vs.ViewName, ViewSQL = vs.ViewSQL};
-
-                    // Ask the user to supply the new view definition SQL statement
-                    var sql = handler(updated);
-
-                    if (sql == null)
-                    {
-                        return; // Discard the view
-                    }
-
-                    // Try to re-create the view with the user-supplied view definition SQL
-                    updated.ViewSQL = sql;
-                    AddSQLiteView(conn, updated, handler);
-                }
-                else
-                    throw;
+                RollbackAfterError(tx);
             }
+
+            return error;
+        }
+
+        /// <summary>
+        /// Checks if a view can be used, as SQLite creates views without checking the names in them.
+        /// </summary>
+        /// <returns>The error message, or NULL if there is none.</returns>
+        private static string CheckView(SQLiteConnection conn, ViewSchema vs)
+        {
+            try
+            {
+                using var cmd = new SQLiteCommand($"SELECT * FROM {Names.QuoteSqlite(vs.SqliteName)} LIMIT 0", conn);
+                using var reader = cmd.ExecuteReader();
+                return null;
+            }
+            catch (SQLiteException ex)
+            {
+                return ex.Message;
+            }
+        }
+
+        private static void Execute(SQLiteConnection conn, string sql)
+        {
+            using var cmd = new SQLiteCommand(sql, conn);
+            cmd.ExecuteNonQuery();
         }
 
         /// <summary>
@@ -651,7 +832,7 @@ namespace DbAccess
         {
             var sb = new StringBuilder();
 
-            sb.Append($"CREATE TABLE [{ts.TableName}] (\n");
+            sb.Append($"CREATE TABLE {Names.QuoteSqlite(ts.SqliteName)} (\n");
 
             var pkey = false;
             for (var i = 0; i < ts.Columns.Count; i++)
@@ -672,7 +853,7 @@ namespace DbAccess
                 sb.Append("    PRIMARY KEY (");
                 for (var i = 0; i < ts.PrimaryKey.Count; i++)
                 {
-                    sb.Append($"[{ts.PrimaryKey[i]}]");
+                    sb.Append(Names.QuoteSqlite(ts.PrimaryKey[i]));
                     if (i < ts.PrimaryKey.Count - 1)
                     {
                         sb.Append(", ");
@@ -693,12 +874,12 @@ namespace DbAccess
                 for (var i = 0; i < ts.ForeignKeys.Count; i++)
                 {
                     var foreignKey = ts.ForeignKeys[i];
-                    var columns = string.Join(", ", foreignKey.Columns.Select(column => $"[{column.ColumnName}]"));
+                    var columns = string.Join(", ", foreignKey.Columns.Select(column => Names.QuoteSqlite(column.ColumnName)));
                     var foreignColumns = string.Join(
                         ", ",
-                        foreignKey.Columns.Select(column => $"[{column.ForeignColumnName}]"));
+                        foreignKey.Columns.Select(column => Names.QuoteSqlite(column.ForeignColumnName)));
                     var stmt =
-                        $"    FOREIGN KEY ({columns})\n        REFERENCES [{foreignKey.ForeignTableName}]({foreignColumns})";
+                        $"    FOREIGN KEY ({columns})\n        REFERENCES {Names.QuoteSqlite(foreignKey.ForeignTableName)}({foreignColumns}){BuildActions(foreignKey)}";
 
                     sb.Append(stmt);
                     if (i < ts.ForeignKeys.Count - 1)
@@ -714,7 +895,7 @@ namespace DbAccess
             {
                 foreach (var t in ts.Indexes)
                 {
-                    var stmt = BuildCreateIndex(ts.TableName, t);
+                    var stmt = BuildCreateIndex(ts.SqliteName, t);
                     sb.Append($"{stmt};\n");
                 }
             }
@@ -735,12 +916,12 @@ namespace DbAccess
             sb.Append("CREATE ");
             if (indexSchema.IsUnique)
                 sb.Append("UNIQUE ");
-            sb.Append($"INDEX [{tableName}_{indexSchema.IndexName}]\n");
-            sb.Append($"ON [{tableName}]\n");
+            sb.Append($"INDEX {Names.QuoteSqlite(indexSchema.IndexName)}\n");
+            sb.Append($"ON {Names.QuoteSqlite(tableName)}\n");
             sb.Append('(');
             for (var i = 0; i < indexSchema.Columns.Count; i++)
             {
-                sb.Append($"[{indexSchema.Columns[i].ColumnName}]");
+                sb.Append(Names.QuoteSqlite(indexSchema.Columns[i].ColumnName));
                 if (!indexSchema.Columns[i].IsAscending)
                     sb.Append(" DESC");
                 if (i < indexSchema.Columns.Count - 1)
@@ -749,8 +930,26 @@ namespace DbAccess
  // for
 
             sb.Append(')');
+            if (indexSchema.Filter != null)
+            {
+                sb.Append($"\nWHERE {indexSchema.Filter}");
+            }
 
             return sb.ToString();
+        }
+
+        private static string BuildActions(ForeignKeySchema foreignKey)
+        {
+            return $"{BuildAction("DELETE", foreignKey.DeleteAction)}{BuildAction("UPDATE", foreignKey.UpdateAction)}";
+
+            static string BuildAction(string name, ForeignKeyAction action) =>
+                action switch
+                    {
+                        ForeignKeyAction.Cascade => $" ON {name} CASCADE",
+                        ForeignKeyAction.SetNull => $" ON {name} SET NULL",
+                        ForeignKeyAction.SetDefault => $" ON {name} SET DEFAULT",
+                        _ => string.Empty
+                    };
         }
 
         /// <summary>
@@ -762,7 +961,7 @@ namespace DbAccess
         private static string BuildColumnStatement(ColumnSchema col, TableSchema ts, ref bool pkey)
         {
             var sb = new StringBuilder();
-            sb.Append($"\t[{col.ColumnName}]\t");
+            sb.Append($"\t{Names.QuoteSqlite(col.ColumnName)}\t");
 
             // Special treatment for IDENTITY columns
             if (col.IsIdentity)
@@ -780,8 +979,9 @@ namespace DbAccess
                 else
                     sb.Append("integer");
             }
-            else
+            else if (col.ColumnType != "sql_variant")
             {
+                // A column without type keeps the type of each value, as sql_variant does.
                 sb.Append(col.ColumnType == "int" ? "integer" : col.ColumnType);
 
                 if (col.Length > 0)
@@ -794,63 +994,10 @@ namespace DbAccess
             if (col.IsCaseSensitive.HasValue && !col.IsCaseSensitive.Value)
                 sb.Append(" COLLATE NOCASE");
 
-            var defval = StripParens(col.DefaultValue);
-            defval = DiscardNational(defval);
-            _log.DebugFormat("DEFAULT VALUE BEFORE [{0}] AFTER [{1}]", col.DefaultValue, defval);
-            if (defval != string.Empty && defval.Contains("GETDATE", StringComparison.CurrentCultureIgnoreCase))
-            {
-                _log.DebugFormat("converted SQL Server GETDATE() to CURRENT_TIMESTAMP for column [{0}]", col.ColumnName);
-                sb.Append(" DEFAULT (CURRENT_TIMESTAMP)");
-            }
-            else if (defval != string.Empty && IsValidDefaultValue(defval))
-                sb.Append($" DEFAULT {defval}");
+            if (col.DefaultValue != null)
+                sb.Append($" DEFAULT {col.DefaultValue}");
 
             return sb.ToString();
-        }
-
-        /// <summary>
-        /// Discards the national prefix if exists (e.g., N'sometext') which is not
-        /// supported in SQLite.
-        /// </summary>
-        /// <param name="value">The value.</param>
-        /// <returns></returns>
-        private static string DiscardNational(string value)
-        {
-            var rx = DiscardRx();
-            var m = rx.Match(value);
-            return m.Success ? m.Groups[1].Value : value;
-        }
-
-        /// <summary>
-        /// Check if the DEFAULT clause is valid by SQLite standards
-        /// </summary>
-        /// <param name="value"></param>
-        /// <returns></returns>
-        private static bool IsValidDefaultValue(string value)
-        {
-            return IsSingleQuoted(value) || double.TryParse(
-                       value,
-                       NumberStyles.Float,
-                       CultureInfo.InvariantCulture,
-                       out _);
-        }
-
-        private static bool IsSingleQuoted(string value)
-        {
-            value = value.Trim();
-            return value.StartsWith('\'') && value.EndsWith('\'');
-        }
-
-        /// <summary>
-        /// Strip any parentheses from the string.
-        /// </summary>
-        /// <param name="value">The string to strip</param>
-        /// <returns>The stripped string</returns>
-        private static string StripParens(string value)
-        {
-            var rx = StripParensRx();
-            var m = rx.Match(value);
-            return !m.Success ? value : StripParens(m.Groups[1].Value);
         }
 
         /// <summary>
@@ -864,7 +1011,8 @@ namespace DbAccess
         private static DatabaseSchema ReadSqlServerSchema(
             string connString,
             SqlConversionHandler handler,
-            SqlTableSelectionHandler selectionHandler)
+            SqlTableSelectionHandler selectionHandler,
+            bool createViews)
         {
             // First step is to read the names of all tables in the database
             var tables = new List<TableSchema>();
@@ -924,10 +1072,9 @@ namespace DbAccess
                 }
 
                 CheckCancelled();
-                RemoveForeignKeysToMissingTables(tables);
             }
 
-            var removedbo = RemoveDboRx();
+            ResolveForeignKeys(tables);
 
             // Continue and read all of the views in the database
             var views = new List<ViewSchema>();
@@ -935,60 +1082,131 @@ namespace DbAccess
             {
                 conn.Open();
 
-                var cmd = new SqlCommand(@"SELECT TABLE_NAME, VIEW_DEFINITION  from INFORMATION_SCHEMA.VIEWS", conn);
+                // INFORMATION_SCHEMA.VIEWS cuts off long definitions. Views used by others are usually older.
+                using var cmd = new SqlCommand(
+                    @"SELECT V.name AS ViewName, M.definition AS Definition,
+  CASE WHEN EXISTS (SELECT 1 FROM sys.columns C WHERE C.object_id = V.object_id AND C.collation_name IS NOT NULL) THEN 1 ELSE 0 END AS ReturnsText
+FROM sys.views V
+LEFT JOIN sys.sql_modules M ON M.object_id = V.object_id
+WHERE V.is_ms_shipped = 0
+ORDER BY V.create_date, V.object_id",
+                    conn);
                 using var reader = cmd.ExecuteReader();
-                var count = 0;
+                var textColumns = tables.SelectMany(table => table.Columns)
+                    .Where(column => column.IsCaseSensitive.HasValue)
+                    .Select(column => column.ColumnName)
+                    .ToHashSet(StringComparer.OrdinalIgnoreCase);
                 while (reader.Read())
                 {
-                    var vs = new ViewSchema();
-
-                    if (reader["TABLE_NAME"] == DBNull.Value)
-                        continue;
-                    if (reader["VIEW_DEFINITION"] == DBNull.Value)
-                        continue;
-                    vs.ViewName = (string)reader["TABLE_NAME"];
-                    vs.ViewSQL = (string)reader["VIEW_DEFINITION"];
-
-                    // Remove all ".dbo" strings from the view definition
-                    vs.ViewSQL = removedbo.Replace(vs.ViewSQL, string.Empty);
-
-                    views.Add(vs);
-
-                    count++;
                     CheckCancelled();
-                    handler(false, true, 50 + (int)(count * 50.0 / views.Count), $"Parsed view {vs.ViewName}");
+                    var name = (string) reader["ViewName"];
+                    if (reader["Definition"] == DBNull.Value)
+                    {
+                        if (createViews)
+                        {
+                            Warn($"View {name} was not converted, because its definition is encrypted or not accessible");
+                        }
 
-                    _log.DebugFormat("parsed view schema for [{0}]", vs.ViewName);
+                        continue;
+                    }
+
+                    var sql = ViewConverter.RemoveDefaultSchema((string) reader["Definition"]);
+                    views.Add(
+                        new ViewSchema
+                        {
+                            ViewName = name,
+                            ViewSQL = sql,
+                            JoinsTextWithPlus = ViewConverter.JoinsTextWithPlus(
+                                sql,
+                                (int) reader["ReturnsText"] == 1,
+                                textColumns)
+                        });
+                    handler(false, true, 50, $"Parsed view {name}");
+
+                    _log.DebugFormat("parsed view schema for [{0}]", name);
                 }
-                // while
-                // using
-
             }
- // using
+
+            AssignIndexNames(tables, views);
 
             var ds = new DatabaseSchema {Tables = tables, Views = views};
             return ds;
         }
 
         /// <summary>
-        /// Removes the foreign keys that reference tables which are not converted. SQLite rejects any change
-        /// of a table with such a foreign key.
+        /// Chooses the table names in SQLite, which has no schemas.
         /// </summary>
-        private static void RemoveForeignKeysToMissingTables(List<TableSchema> tables)
+        private static void AssignTableNames(List<TableSchema> tables)
         {
-            var names = tables.Select(table => table.TableName).ToHashSet(StringComparer.OrdinalIgnoreCase);
+            var usedNames = Names.CreateSet();
+            foreach (var group in tables.GroupBy(table => table.TableName, StringComparer.OrdinalIgnoreCase))
+            {
+                // Views refer to the tables of the default schema without their schema.
+                var plain = group.Count() == 1
+                                ? group.First()
+                                : group.FirstOrDefault(table => table.TableSchemaName == "dbo");
+                if (plain != null)
+                {
+                    plain.SqliteName = Names.MakeUnique(plain.TableName, usedNames);
+                }
+            }
+
+            foreach (var table in tables.Where(table => table.SqliteName == null))
+            {
+                table.SqliteName = Names.MakeUnique($"{table.TableSchemaName}_{table.TableName}", usedNames);
+                Warn($"Table {table.DisplayName} was named {table.SqliteName}, because its name exists in several schemas");
+            }
+        }
+
+        /// <summary>
+        /// Index names must be unique in the whole SQLite database, and also differ from tables and views.
+        /// </summary>
+        private static void AssignIndexNames(List<TableSchema> tables, List<ViewSchema> views)
+        {
+            var usedNames = Names.CreateSet();
+            usedNames.UnionWith(tables.Select(table => table.SqliteName));
+            usedNames.UnionWith(views.Select(view => view.ViewName));
             foreach (var table in tables)
             {
-                foreach (var key in table.ForeignKeys.Where(key => !names.Contains(key.ForeignTableName)))
+                foreach (var index in table.Indexes)
                 {
-                    _log.WarnFormat(
-                        "removed foreign key [{0}].[{1}], because table [{2}] is not converted",
-                        table.TableName,
-                        string.Join(", ", key.Columns.Select(column => column.ColumnName)),
-                        key.ForeignTableName);
+                    index.IndexName = Names.MakeUnique($"{table.SqliteName}_{index.IndexName}", usedNames);
                 }
+            }
+        }
 
-                table.ForeignKeys.RemoveAll(key => !names.Contains(key.ForeignTableName));
+        /// <summary>
+        /// Lets the foreign keys use the table names in SQLite, and removes those that reference tables which
+        /// are not converted. SQLite rejects any change of a table with such a foreign key.
+        /// </summary>
+        private static void ResolveForeignKeys(List<TableSchema> tables)
+        {
+            AssignTableNames(tables);
+
+            var names = tables.ToDictionary(table => (table.TableSchemaName, table.TableName), table => table.SqliteName);
+            foreach (var table in tables)
+            {
+                table.ForeignKeys.RemoveAll(
+                    key =>
+                    {
+                        if (names.ContainsKey((key.ForeignTableSchemaName, key.ForeignTableName)))
+                        {
+                            return false;
+                        }
+
+                        _log.WarnFormat(
+                            "removed foreign key [{0}].[{1}], because table [{2}] is not converted",
+                            table.TableName,
+                            string.Join(", ", key.Columns.Select(column => column.ColumnName)),
+                            key.ForeignTableName);
+                        return true;
+                    });
+
+                foreach (var key in table.ForeignKeys)
+                {
+                    key.TableName = table.SqliteName;
+                    key.ForeignTableName = names[(key.ForeignTableSchemaName, key.ForeignTableName)];
+                }
             }
         }
 
@@ -1015,9 +1233,10 @@ namespace DbAccess
                               TableName = tableName, TableSchemaName = tschma, Columns = []
                           };
             var cmd = new SqlCommand(
-                "SELECT COLUMN_NAME,COLUMN_DEFAULT,IS_NULLABLE,DATA_TYPE,  (columnproperty(object_id(QUOTENAME(TABLE_SCHEMA) + '.' + QUOTENAME(TABLE_NAME)), COLUMN_NAME, 'IsIdentity')) AS [IDENT], CHARACTER_MAXIMUM_LENGTH AS CSIZE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @tableName ORDER BY ORDINAL_POSITION ASC",
+                "SELECT COLUMN_NAME,COLUMN_DEFAULT,IS_NULLABLE,DATA_TYPE,  (columnproperty(object_id(QUOTENAME(TABLE_SCHEMA) + '.' + QUOTENAME(TABLE_NAME)), COLUMN_NAME, 'IsIdentity')) AS [IDENT], CHARACTER_MAXIMUM_LENGTH AS CSIZE, COLLATION_NAME FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @tableName AND TABLE_SCHEMA = @schemaName ORDER BY ORDINAL_POSITION ASC",
                 conn);
             cmd.Parameters.AddWithValue("@tableName", tableName);
+            cmd.Parameters.AddWithValue("@schemaName", tschma);
             using (var reader = cmd.ExecuteReader())
             {
                 while (reader.Read())
@@ -1043,6 +1262,7 @@ namespace DbAccess
                     var length = reader["CSIZE"] != DBNull.Value ? Convert.ToInt32(reader["CSIZE"]) : 0;
 
                     ValidateDataType(dataType);
+                    var sqlServerType = dataType;
 
                     switch (dataType)
                     {
@@ -1075,9 +1295,6 @@ namespace DbAccess
                         case "bigint":
                             dataType = "integer";
                             break;
-                        case "sql_variant":
-                            dataType = "blob";
-                            break;
                         case "xml":
                             dataType = "varchar";
                             break;
@@ -1092,29 +1309,24 @@ namespace DbAccess
                             break;
                     }
 
-                    if (dataType == "bit" || dataType == "int")
+                    if (!DefaultValueConverter.TryConvert(colDefault, sqlServerType, out var defaultValue))
                     {
-                        switch (colDefault)
-                        {
-                            case "('False')":
-                                colDefault = "(0)";
-                                break;
-                            case "('True')":
-                                colDefault = "(1)";
-                                break;
-                        }
+                        Warn($"Default value {colDefault} of {res.DisplayName}.{colName} was not converted");
                     }
 
-                    colDefault = FixDefaultValueString(colDefault);
-
+                    var collation = reader["COLLATION_NAME"] as string;
                     var col = new ColumnSchema
                                   {
                                       ColumnName = colName,
                                       ColumnType = dataType,
+                                      SqlServerType = sqlServerType,
+                                      IsCaseSensitive = collation == null
+                                                            ? null
+                                                            : !collation.Contains("_CI", StringComparison.OrdinalIgnoreCase),
                                       Length = length,
                                       IsNullable = isNullable,
                                       IsIdentity = isIdentity,
-                                      DefaultValue = AdjustDefaultValue(colDefault)
+                                      DefaultValue = defaultValue
                                   };
                     res.Columns.Add(col);
                 }
@@ -1122,80 +1334,73 @@ namespace DbAccess
             }
  // using
 
-            // Find PRIMARY KEY information
-            var cmd2 = new SqlCommand("EXEC sp_pkeys @table_name, @table_owner", conn);
-            cmd2.Parameters.AddWithValue("@table_name", tableName);
-            cmd2.Parameters.AddWithValue("@table_owner", tschma);
-            using (var reader = cmd2.ExecuteReader())
-            {
-                res.PrimaryKey = [];
-                while (reader.Read())
-                {
-                    var colName = (string) reader["COLUMN_NAME"];
-                    res.PrimaryKey.Add(colName);
-                }
- // while
-            }
- // using
-
-            // Find COLLATE information for all columns in the table
-            var cmd4 = new SqlCommand("EXEC sp_tablecollations @tablename", conn);
-            cmd4.Parameters.AddWithValue("@tablename", $"{tschma}.{tableName}");
-            using (var reader = cmd4.ExecuteReader())
-            {
-                while (reader.Read())
-                {
-                    bool? isCaseSensitive = null;
-                    var colName = (string) reader["name"];
-                    if (reader["tds_collation"] != DBNull.Value)
-                    {
-                        var mask = (byte[]) reader["tds_collation"];
-                        isCaseSensitive = (mask[2] & 0x10) == 0;
-                    }
-
-                    if (isCaseSensitive.HasValue)
-                    {
-                        // Update the corresponding column schema.
-                        foreach (var csc in res.Columns)
-                        {
-                            if (csc.ColumnName == colName)
-                            {
-                                csc.IsCaseSensitive = isCaseSensitive;
-                                break;
-                            }
-                        }
-
-                    }
-                }
-            }
-
-            try
-            {
-                // Find index information
-                var cmd3 = new SqlCommand("exec sp_helpindex @objname", conn);
-                cmd3.Parameters.AddWithValue("@objname", $"{tschma}.{tableName}");
-                using var reader = cmd3.ExecuteReader();
-                res.Indexes = [];
-                while (reader.Read())
-                {
-                    var indexName = (string) reader["index_name"];
-                    var desc = (string) reader["index_description"];
-                    var keys = (string) reader["index_keys"];
-
-                    // Don't add the index if it is actually a primary key index
-                    if (desc.Contains("primary key"))
-                        continue;
-
-                    var index = BuildIndexSchema(indexName, desc, keys);
-                    res.Indexes.Add(index);
-                }
-            }
-            catch (Exception ex)
-            {
-                _log.Warn(string.Format("failed to read index information for table [{0}]", tableName), ex);
-            }
+            ReadIndexes(conn, res);
 
             return res;
+        }
+
+        /// <summary>
+        /// Reads the primary key and the indexes of a table.
+        /// </summary>
+        private static void ReadIndexes(SqlConnection conn, TableSchema ts)
+        {
+            ts.PrimaryKey = [];
+            ts.Indexes = [];
+
+            // Only clustered, nonclustered and hash indexes exist in SQLite. An index has one row per column.
+            using var cmd = new SqlCommand(
+                @"SELECT I.name AS IndexName, I.is_primary_key AS IsPrimaryKey, I.is_unique AS IsUnique, I.filter_definition AS Filter, C.name AS ColumnName, IC.is_descending_key AS IsDescending
+FROM sys.indexes I
+INNER JOIN sys.tables T ON T.object_id = I.object_id
+INNER JOIN sys.schemas S ON S.schema_id = T.schema_id
+INNER JOIN sys.index_columns IC ON IC.object_id = I.object_id AND IC.index_id = I.index_id
+INNER JOIN sys.columns C ON C.object_id = IC.object_id AND C.column_id = IC.column_id
+WHERE T.name = @tableName AND S.name = @schemaName AND I.type IN (1, 2, 7) AND I.is_disabled = 0 AND I.is_hypothetical = 0 AND IC.key_ordinal > 0
+ORDER BY I.index_id, IC.key_ordinal",
+                conn);
+            cmd.Parameters.AddWithValue("@tableName", ts.TableName);
+            cmd.Parameters.AddWithValue("@schemaName", ts.TableSchemaName);
+
+            using var reader = cmd.ExecuteReader();
+            IndexSchema index = null;
+            while (reader.Read())
+            {
+                var columnName = (string) reader["ColumnName"];
+                if ((bool) reader["IsPrimaryKey"])
+                {
+                    ts.PrimaryKey.Add(columnName);
+                    continue;
+                }
+
+                var indexName = (string) reader["IndexName"];
+                if (index?.IndexName != indexName)
+                {
+                    index = new IndexSchema { IndexName = indexName, IsUnique = (bool) reader["IsUnique"], Columns = [] };
+                    SetFilter(ts, index, reader["Filter"] as string);
+                    ts.Indexes.Add(index);
+                }
+
+                index.Columns.Add(
+                    new IndexColumn { ColumnName = columnName, IsAscending = !(bool) reader["IsDescending"] });
+            }
+        }
+
+        private static void SetFilter(TableSchema ts, IndexSchema index, string filter)
+        {
+            if (filter == null)
+            {
+                return;
+            }
+
+            index.Filter = IndexFilterConverter.Convert(filter, ts.Columns);
+            if (index.Filter != null || !index.IsUnique)
+            {
+                return;
+            }
+
+            // Without the filter, the index would reject valid rows.
+            index.IsUnique = false;
+            Warn($"Index {index.IndexName} of {ts.DisplayName} is not unique, because its filter {filter} was not converted");
         }
 
         /// <summary>
@@ -1212,51 +1417,14 @@ namespace DbAccess
                 || dataType == "smalldatetime" || dataType == "smallmoney" || dataType == "money"
                 || dataType == "tinyint" || dataType == "uniqueidentifier" || dataType == "xml"
                 || dataType == "sql_variant" || dataType == "datetime2" || dataType == "date" || dataType == "time"
-                || dataType == "decimal" || dataType == "nchar" || dataType == "datetime")
+                || dataType == "decimal" || dataType == "nchar" || dataType == "datetime"
+                || dataType == "datetimeoffset")
             {
                 return;
             }
 
             throw new NotSupportedException($"Validation failed for data type [{dataType}]");
         }
-
-        /// <summary>
-        /// Does some necessary adjustments to a value string that appears in a column DEFAULT
-        /// clause.
-        /// </summary>
-        /// <param name="colDefault">The original default value string (as read from SQL Server).</param>
-        /// <returns>Adjusted DEFAULT value string (for SQLite)</returns>
-        private static string FixDefaultValueString(string colDefault)
-        {
-            var replaced = false;
-            var res = colDefault.Trim();
-
-            // Find first/last indexes in which to search
-            var first = -1;
-            var last = -1;
-            for (var i = 0; i < res.Length; i++)
-            {
-                if (res[i] == '\'' && first == -1)
-                    first = i;
-                if (res[i] == '\'' && first != -1 && i > last)
-                    last = i;
-            }
- // for
-
-            if (first != -1 && last > first)
-                return res.Substring(first, last - first + 1);
-
-            var sb = new StringBuilder();
-            foreach (var t in res.Where(t => t != '(' && t != ')'))
-            {
-                sb.Append(t);
-                replaced = true;
-            }
-
-            return replaced ? $"({sb})" : sb.ToString();
-        }
-
-
 
         /// <summary>
         /// Add foreign key schema object from the specified components (Read from SQL Server).
@@ -1269,11 +1437,12 @@ namespace DbAccess
 
             // A foreign key with several columns has one row per column.
             using var cmd = new SqlCommand(
-                @"SELECT FK.name AS ConstraintName, C.name AS ColumnName, RT.name AS ForeignTableName, RC.name AS ForeignColumnName, FK.delete_referential_action_desc AS DeleteRule
+                @"SELECT FK.name AS ConstraintName, C.name AS ColumnName, RT.name AS ForeignTableName, RS.name AS ForeignSchemaName, RC.name AS ForeignColumnName, FK.delete_referential_action AS DeleteAction, FK.update_referential_action AS UpdateAction
 FROM sys.foreign_keys FK
 INNER JOIN sys.tables T ON T.object_id = FK.parent_object_id
 INNER JOIN sys.schemas S ON S.schema_id = T.schema_id
 INNER JOIN sys.tables RT ON RT.object_id = FK.referenced_object_id
+INNER JOIN sys.schemas RS ON RS.schema_id = RT.schema_id
 INNER JOIN sys.foreign_key_columns FKC ON FKC.constraint_object_id = FK.object_id
 INNER JOIN sys.columns C ON C.object_id = FKC.parent_object_id AND C.column_id = FKC.parent_column_id
 INNER JOIN sys.columns RC ON RC.object_id = FKC.referenced_object_id AND RC.column_id = FKC.referenced_column_id
@@ -1295,71 +1464,20 @@ ORDER BY FK.object_id, FKC.constraint_column_id",
                         {
                             TableName = ts.TableName,
                             ForeignTableName = (string) reader["ForeignTableName"],
-                            CascadeOnDelete = (string) reader["DeleteRule"] == "CASCADE"
+                            ForeignTableSchemaName = (string) reader["ForeignSchemaName"],
+                            DeleteAction = (ForeignKeyAction) (byte) reader["DeleteAction"],
+                            UpdateAction = (ForeignKeyAction) (byte) reader["UpdateAction"]
                         });
                     previousName = name;
                 }
 
+                var columnName = (string) reader["ColumnName"];
                 ts.ForeignKeys[^1].Columns.Add(
-                    new ForeignKeyColumn((string) reader["ColumnName"], (string) reader["ForeignColumnName"]));
+                    new ForeignKeyColumn(
+                        columnName,
+                        (string) reader["ForeignColumnName"],
+                        ts.Columns.First(column => column.ColumnName == columnName).DefaultValue));
             }
-        }
-
-        /// <summary>
-        /// Builds an index schema object from the specified components (Read from SQL Server).
-        /// </summary>
-        /// <param name="indexName">The name of the index</param>
-        /// <param name="desc">The description of the index</param>
-        /// <param name="keys">Key columns that are part of the index.</param>
-        /// <returns>An index schema object that represents our knowledge of the index</returns>
-        private static IndexSchema BuildIndexSchema(string indexName, string desc, string keys)
-        {
-            var res = new IndexSchema {IndexName = indexName};
-
-            // Determine if this is a unique index or not.
-            var descParts = desc.Split(',');
-            if (descParts.Any(p => p.Trim().Contains("unique")))
-            {
-                res.IsUnique = true;
-            }
-
-            // Get all key names and check if they are ASCENDING or DESCENDING
-            res.Columns = [];
-            var keysParts = keys.Split(',');
-            foreach (var p in keysParts)
-            {
-                var m = _keyRx.Match(p.Trim());
-                if (!m.Success)
-                {
-                    throw new FormatException($"Illegal key name [{p}] in index [{indexName}]");
-                }
-
-                var key = m.Groups[1].Value;
-                var ic = new IndexColumn
-                             {
-                                 ColumnName = key, IsAscending = !m.Groups[2].Success
-                             };
-
-                res.Columns.Add(ic);
-            }
-
-            return res;
-        }
-
-        /// <summary>
-        /// More adjustments for the DEFAULT value clause.
-        /// </summary>
-        /// <param name="val">The value to adjust</param>
-        /// <returns>Adjusted DEFAULT value string</returns>
-        private static string AdjustDefaultValue(string val)
-        {
-            if (string.IsNullOrEmpty(val))
-            {
-                return val;
-            }
-
-            var m = _defaultValueRx.Match(val);
-            return m.Success ? m.Groups[1].Value : val;
         }
 
         /// <summary>
@@ -1393,19 +1511,19 @@ ORDER BY FK.object_id, FKC.constraint_column_id",
             {
                 conn.Open();
 
-                // foreach
+                var usedNames = Names.CreateSet();
                 foreach (var dt in schema)
                 {
-                    AddTableTriggers(conn, dt);
+                    AddTableTriggers(conn, dt, usedNames);
                 }
             }
 
             _log.Debug("finished adding triggers to schema");
         }
 
-        private static void AddTableTriggers(SQLiteConnection conn, TableSchema dt)
+        private static void AddTableTriggers(SQLiteConnection conn, TableSchema dt, ISet<string> usedNames)
         {
-            var triggers = TriggerBuilder.GetForeignKeyTriggers(dt);
+            var triggers = TriggerBuilder.GetForeignKeyTriggers(dt, usedNames);
             foreach (var trigger in triggers)
             {
                 using var cmd = new SQLiteCommand(WriteTriggerSchema(trigger), conn);
@@ -1420,31 +1538,16 @@ ORDER BY FK.object_id, FKC.constraint_column_id",
         /// <returns>Executable script</returns>
         public static string WriteTriggerSchema(TriggerSchema ts)
         {
-            return $@"CREATE TRIGGER [{ts.Name}] {ts.Type} {ts.Event} ON [{ts.Table}] BEGIN {ts.Body} END;";
+            var condition = ts.Condition == null ? string.Empty : $" WHEN {ts.Condition}";
+            return
+                $"CREATE TRIGGER {Names.QuoteSqlite(ts.Name)} {ts.Type} {ts.Event} ON {Names.QuoteSqlite(ts.Table)}{condition} BEGIN {ts.Body} END;";
         }
 
         private static bool _cancelled;
 
-        private static readonly Regex _keyRx = KeyRx();
-
-        private static readonly Regex _defaultValueRx = DefaultValueRx();
+        private static readonly List<string> _warnings = [];
 
         private static readonly ILog _log = LogManager.GetLogger(typeof(SqlServerToSQLite));
-
-        [GeneratedRegex(@"(([a-zA-Z_�������0-9\.]|(\s+))+)(\(\-\))?")]
-        private static partial Regex KeyRx();
-
-        [GeneratedRegex(@"N\'([^\']*)\'")]
-        private static partial Regex DiscardRx();
-
-        [GeneratedRegex(@"\(([^\)]*)\)")]
-        private static partial Regex StripParensRx();
-
-        [GeneratedRegex(@"dbo\.", RegexOptions.IgnoreCase | RegexOptions.Compiled, "de-DE")]
-        private static partial Regex RemoveDboRx();
-
-        [GeneratedRegex(@"\(N(\'.*\')\)")]
-        private static partial Regex DefaultValueRx();
     }
 
     /// <summary>

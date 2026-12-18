@@ -110,11 +110,19 @@ namespace Tests
         [Fact]
         public void Failed_conversion_keeps_the_existing_file()
         {
-            // The value does not fit into System.Decimal.
-            using var db = new TestDatabase("CREATE TABLE T(V decimal(38,0))", $"INSERT T VALUES ({new string('9', 38)})");
+            using var db = new TestDatabase("CREATE TABLE T(Id int)", "INSERT T VALUES (1)");
             File.WriteAllText(db.SqlitePath, "existing");
 
-            Assert.NotNull(db.Convert());
+            Assert.Equal(
+                "test",
+                db.Convert(
+                    progress: message =>
+                    {
+                        if (message.StartsWith("Preparing to insert"))
+                        {
+                            throw new InvalidOperationException("test");
+                        }
+                    }));
             Assert.Equal("existing", File.ReadAllText(db.SqlitePath));
             Assert.Equal(["result.db"], db.Files);
         }

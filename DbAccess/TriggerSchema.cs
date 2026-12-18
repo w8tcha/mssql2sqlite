@@ -58,6 +58,10 @@ namespace DbAccess
         /// <value>The type.</value>
         public TriggerType Type { get; set; }
         /// <summary>
+        /// Gets or sets the condition for running the trigger, or NULL if it always runs.
+        /// </summary>
+        public string Condition { get; set; }
+        /// <summary>
         /// Gets or sets the body.
         /// </summary>
         /// <value>The body.</value>

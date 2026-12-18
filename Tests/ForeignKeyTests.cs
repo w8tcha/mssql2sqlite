@@ -101,7 +101,74 @@ namespace Tests
                 "INSERT P VALUES (1); INSERT C VALUES (1)");
 
             Assert.Null(db.Convert(triggers: true));
-            Assert.Equal(3L, db.Query("SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"));
+            Assert.Equal(4L, db.Query("SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"));
+        }
+
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public void Actions_of_foreign_keys_are_kept(bool native, bool triggers)
+        {
+            using var db = new TestDatabase(
+                "CREATE TABLE P(Id int PRIMARY KEY)",
+                "CREATE TABLE SetsNull(Pid int REFERENCES P(Id) ON DELETE SET NULL ON UPDATE CASCADE)",
+                "CREATE TABLE SetsDefault(Pid int DEFAULT 0 REFERENCES P(Id) ON DELETE SET DEFAULT ON UPDATE SET NULL)",
+                "INSERT P VALUES (0), (1), (2), (3); INSERT SetsNull VALUES (1), (2); INSERT SetsDefault VALUES (1), (3)");
+
+            Assert.Null(db.Convert(triggers: triggers));
+            db.Query("DELETE FROM P WHERE Id = 1", native);
+            db.Query("UPDATE P SET Id = 20 WHERE Id = 2", native);
+            db.Query("UPDATE P SET Id = 30 WHERE Id = 3", native);
+
+            Assert.Equal("NULL,20", db.Query("SELECT group_concat(ifnull(Pid, 'NULL')) FROM (SELECT * FROM SetsNull ORDER BY Pid)"));
+            Assert.Equal("NULL,0", db.Query("SELECT group_concat(ifnull(Pid, 'NULL')) FROM (SELECT * FROM SetsDefault ORDER BY Pid)"));
+        }
+
+        [Theory]
+        [InlineData(true, false)]
+        [InlineData(false, true)]
+        [InlineData(true, true)]
+        public void Referenced_key_cannot_be_changed_without_an_action(bool native, bool triggers)
+        {
+            using var db = new TestDatabase(
+                "CREATE TABLE P(Id int PRIMARY KEY, V int)",
+                "CREATE TABLE C(Pid int REFERENCES P(Id))",
+                "INSERT P VALUES (1, 0), (2, 0); INSERT C VALUES (1)");
+
+            Assert.Null(db.Convert(triggers: triggers));
+            db.Query("UPDATE P SET V = 5", native);
+            db.Query("UPDATE P SET Id = 3 WHERE Id = 2", native);
+            Assert.Throws<SQLiteException>(() => db.Query("UPDATE P SET Id = 9 WHERE Id = 1", native));
+        }
+
+        [Theory]
+        [InlineData(true)]
+        [InlineData(false)]
+        public void Rows_may_reference_themselves(bool native)
+        {
+            using var db = new TestDatabase(
+                "CREATE TABLE N(Id int PRIMARY KEY, Pid int NOT NULL REFERENCES N(Id))",
+                "INSERT N VALUES (1, 1), (2, 1), (3, 2)");
+
+            Assert.Null(db.Convert(triggers: true));
+            db.Query("INSERT INTO N VALUES (7, 7)", native);
+            db.Query("UPDATE N SET Id = 9, Pid = 9 WHERE Id = 7", native);
+            Assert.Throws<SQLiteException>(() => db.Query("INSERT INTO N VALUES (8, 99)", native));
+            db.Query("DELETE FROM N", native);
+            Assert.Equal(0L, db.Query("SELECT count(*) FROM N"));
+        }
+
+        [Fact]
+        public void Similar_foreign_keys_get_different_trigger_names()
+        {
+            using var db = new TestDatabase(
+                "CREATE TABLE P(Id int PRIMARY KEY)",
+                "CREATE TABLE A(B_C int REFERENCES P(Id))",
+                "CREATE TABLE A_B(C int REFERENCES P(Id))");
+
+            Assert.Null(db.Convert(triggers: true));
+            Assert.Equal(8L, db.Query("SELECT count(*) FROM sqlite_master WHERE type = 'trigger'"));
         }
     }
 }

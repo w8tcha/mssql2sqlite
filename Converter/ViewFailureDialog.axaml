@@ -6,6 +6,7 @@
   <DockPanel Margin="20">
     <TextBlock DockPanel.Dock="Top" TextWrapping="Wrap" Margin="0,0,0,12"
                Text="View syntax cannot be transferred automatically to SQLite. Please edit the view definition and press OK, or press Cancel to discard the view." />
+    <SelectableTextBlock x:Name="lblError" DockPanel.Dock="Top" TextWrapping="Wrap" FontWeight="SemiBold" Margin="0,0,0,12" />
     <StackPanel DockPanel.Dock="Bottom" Orientation="Horizontal" HorizontalAlignment="Right"
                 Spacing="10" Margin="0,16,0,0">
       <Button Content="Cancel" IsCancel="True" Click="Cancel_Click" />

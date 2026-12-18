@@ -9,9 +9,14 @@ namespace DbAccess
 
         public string ColumnType { get; set; }
 
+        public string SqlServerType { get; set; }
+
         public int Length { get; set; }
         public bool IsNullable { get; set; }
 
+        /// <summary>
+        /// Gets or sets the default value as a SQLite expression, or NULL if there is none.
+        /// </summary>
         public string DefaultValue { get; set; }
 
         public bool IsIdentity { get; set; }
