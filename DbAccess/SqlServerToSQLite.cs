@@ -212,6 +212,8 @@ namespace DbAccess
             // Go over all tables in the schema and copy their rows
             for (var i = 0; i < schema.Count; i++)
             {
+                CheckSpatialReferences(ssconn, schema[i]);
+
                 var tx = sqconn.BeginTransaction();
                 try
                 {
@@ -607,7 +609,10 @@ namespace DbAccess
             sb.Append("SELECT ");
             for (var i = 0; i < ts.Columns.Count; i++)
             {
-                sb.Append(Names.QuoteSqlServer(ts.Columns[i].ColumnName));
+                var name = Names.QuoteSqlServer(ts.Columns[i].ColumnName);
+
+                // The client cannot read these types, so let the server convert them to text.
+                sb.Append(IsClrType(ts.Columns[i].SqlServerType) ? $"{name}.ToString()" : name);
                 if (i < ts.Columns.Count - 1)
                 {
                     sb.Append(", ");
@@ -1259,7 +1264,9 @@ ORDER BY V.create_date, V.object_id",
                     var isIdentity = false;
                     if (reader["IDENT"] != DBNull.Value)
                         isIdentity = (int) reader["IDENT"] == 1;
-                    var length = reader["CSIZE"] != DBNull.Value ? Convert.ToInt32(reader["CSIZE"]) : 0;
+                    var length = reader["CSIZE"] != DBNull.Value && !IsClrType(dataType)
+                                     ? Convert.ToInt32(reader["CSIZE"])
+                                     : 0;
 
                     ValidateDataType(dataType);
                     var sqlServerType = dataType;
@@ -1302,6 +1309,9 @@ ORDER BY V.create_date, V.object_id",
                             dataType = "guid";
                             break;
                         case "ntext":
+                        case "geography":
+                        case "geometry":
+                        case "hierarchyid":
                             dataType = "text";
                             break;
                         case "nchar":
@@ -1403,6 +1413,27 @@ ORDER BY I.index_id, IC.key_ordinal",
             Warn($"Index {index.IndexName} of {ts.DisplayName} is not unique, because its filter {filter} was not converted");
         }
 
+        private static bool IsClrType(string dataType) => dataType is "geography" or "geometry" or "hierarchyid";
+
+        /// <summary>
+        /// The text of a spatial value does not contain its reference system, so report unusual ones.
+        /// </summary>
+        private static void CheckSpatialReferences(SqlConnection conn, TableSchema ts)
+        {
+            foreach (var column in ts.Columns.Where(column => column.SqlServerType is "geography" or "geometry"))
+            {
+                var srid = column.SqlServerType == "geography" ? 4326 : 0;
+                var name = Names.QuoteSqlServer(column.ColumnName);
+                using var cmd = new SqlCommand(
+                    $"SELECT TOP 1 {name}.STSrid FROM {Names.QuoteSqlServer(ts.TableSchemaName)}.{Names.QuoteSqlServer(ts.TableName)} WHERE {name}.STSrid <> {srid}",
+                    conn);
+                if (cmd.ExecuteScalar() is int other)
+                {
+                    Warn($"The spatial reference system of {ts.DisplayName}.{column.ColumnName}, such as {other}, was not converted");
+                }
+            }
+        }
+
         /// <summary>
         /// Small validation method to make sure we don't miss anything without getting
         /// an exception.
@@ -1418,7 +1449,7 @@ ORDER BY I.index_id, IC.key_ordinal",
                 || dataType == "tinyint" || dataType == "uniqueidentifier" || dataType == "xml"
                 || dataType == "sql_variant" || dataType == "datetime2" || dataType == "date" || dataType == "time"
                 || dataType == "decimal" || dataType == "nchar" || dataType == "datetime"
-                || dataType == "datetimeoffset")
+                || dataType == "datetimeoffset" || IsClrType(dataType))
             {
                 return;
             }

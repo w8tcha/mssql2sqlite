@@ -59,6 +59,34 @@ namespace Tests
         }
 
         [Fact]
+        public void Spatial_values_and_hierarchies_are_converted_to_text()
+        {
+            using var db = new TestDatabase(
+                "CREATE TABLE T(H hierarchyid PRIMARY KEY, G geography, M geometry, Parent hierarchyid REFERENCES T(H))",
+                "INSERT T VALUES ('/', NULL, NULL, NULL), ('/1/2.5/', 'POINT (-122.34900000000002 47.651)', 'LINESTRING (0 0, 1.5 2 3 4)', '/')");
+
+            Assert.Null(db.Convert(triggers: true));
+            Assert.Equal("/1/2.5/", db.Query("SELECT H FROM T WHERE Parent = '/'"));
+            Assert.Equal("POINT (-122.34900000000002 47.651)", db.Query("SELECT G FROM T WHERE Parent = '/'"));
+            Assert.Equal("LINESTRING (0 0, 1.5 2 3 4)", db.Query("SELECT M FROM T WHERE Parent = '/'"));
+            Assert.Equal(1L, db.Query("SELECT count(*) FROM T WHERE G IS NULL AND M IS NULL"));
+            Assert.Null(db.Query("PRAGMA foreign_key_check"));
+            Assert.Equal("Finished converting database", db.Message);
+        }
+
+        [Fact]
+        public void Unusual_spatial_reference_system_is_reported()
+        {
+            using var db = new TestDatabase(
+                "CREATE TABLE T(G geography, M geometry)",
+                "INSERT T VALUES ('POINT (1 2)', geometry::STGeomFromText('POINT (1 2)', 25832))");
+
+            Assert.Null(db.Convert());
+            Assert.Contains("T.M, such as 25832", db.Message);
+            Assert.DoesNotContain("T.G", db.Message);
+        }
+
+        [Fact]
         public void Offset_of_a_date_is_kept()
         {
             using var db = new TestDatabase(
