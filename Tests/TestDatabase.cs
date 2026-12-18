@@ -73,9 +73,9 @@ namespace Tests
             return error;
         }
 
-        public object Query(string sql)
+        public object Query(string sql, bool foreignKeys = true)
         {
-            using var conn = new SQLiteConnection($"Data Source={this.SqlitePath}");
+            using var conn = new SQLiteConnection($"Data Source={this.SqlitePath};Foreign Keys={foreignKeys}");
             conn.Open();
             using var cmd = new SQLiteCommand(sql, conn);
             return cmd.ExecuteScalar();

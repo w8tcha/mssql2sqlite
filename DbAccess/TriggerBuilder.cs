@@ -1,110 +1,95 @@
-﻿namespace DbAccess
+namespace DbAccess
 {
     using System.Collections.Generic;
+    using System.Linq;
 
     /// <summary>
-    /// The trigger builder.
+    /// Builds the triggers that enforce foreign keys.
     /// </summary>
     public static class TriggerBuilder
     {
         public static IList<TriggerSchema> GetForeignKeyTriggers(TableSchema dt)
         {
-            IList<TriggerSchema> result = new List<TriggerSchema>();
-
-            foreach (var fks in dt.ForeignKeys)
-            {
-                result.Add(GenerateInsertTrigger(fks));
-                result.Add(GenerateUpdateTrigger(fks));
-                result.Add(GenerateDeleteTrigger(fks));
-            }
-
-            return result;
+            // Several foreign keys may be defined for the same columns, which need the triggers only once.
+            return dt.ForeignKeys
+                .DistinctBy(fks => MakeTriggerName(fks, string.Empty).ToUpperInvariant())
+                .SelectMany(
+                    fks => new[]
+                               {
+                                   GenerateInsertTrigger(fks), GenerateUpdateTrigger(fks), GenerateDeleteTrigger(fks)
+                               })
+                .ToList();
         }
 
         private static string MakeTriggerName(ForeignKeySchema fks, string prefix)
         {
-            return $"{prefix}_{fks.TableName}_{fks.ColumnName}_{fks.ForeignTableName}_{fks.ForeignColumnName}";
+            var columns = string.Join("_", fks.Columns.Select(column => column.ColumnName));
+            var foreignColumns = string.Join("_", fks.Columns.Select(column => column.ForeignColumnName));
+            return $"{prefix}_{fks.TableName}_{columns}_{fks.ForeignTableName}_{foreignColumns}";
         }
 
         /// <summary>
-        /// The generate insert trigger.
+        /// Creates the trigger that rejects inserted rows without a matching row in the referenced table.
         /// </summary>
-        /// <param name="fks">
-        /// The fks.
-        /// </param>
-        /// <returns>
-        /// The <see cref="TriggerSchema"/>.
-        /// </returns>
         public static TriggerSchema GenerateInsertTrigger(ForeignKeySchema fks)
         {
-            var trigger = new TriggerSchema
-                              {
-                                  Name = MakeTriggerName(fks, "fki"), Type = TriggerType.Before, Event = TriggerEvent.Insert,
-                                  Table = fks.TableName
-                              };
-
-            var nullString = string.Empty;
-            if (fks.IsNullable)
-            { 
-                nullString = $" NEW.{fks.ColumnName} IS NOT NULL AND";
-            }
-             
-            trigger.Body =
-                $"SELECT RAISE(ROLLBACK, 'insert on table {fks.TableName} violates foreign key constraint {trigger.Name}') WHERE{nullString} (SELECT {fks.ForeignColumnName} FROM {fks.ForeignTableName} WHERE {fks.ForeignColumnName} = NEW.{fks.ColumnName}) IS NULL; ";
-            return trigger;
+            var name = MakeTriggerName(fks, "fki");
+            return new TriggerSchema
+                       {
+                           Name = name, Type = TriggerType.Before, Event = TriggerEvent.Insert, Table = fks.TableName,
+                           Body = BuildReferenceCheck(fks, "insert", name)
+                       };
         }
 
         /// <summary>
-        /// The generate update trigger.
+        /// Creates the trigger that rejects updated rows without a matching row in the referenced table.
         /// </summary>
-        /// <param name="fks">
-        /// The fks.
-        /// </param>
-        /// <returns>
-        /// The <see cref="TriggerSchema"/>.
-        /// </returns>
         public static TriggerSchema GenerateUpdateTrigger(ForeignKeySchema fks)
         {
-            var trigger = new TriggerSchema
-                              {
-                                  Name = MakeTriggerName(fks, "fku"), Type = TriggerType.Before, Event = TriggerEvent.Update,
-                                  Table = fks.TableName
-                              };
-
-            var triggerName = trigger.Name;
-            var nullString = string.Empty;
-            if (fks.IsNullable)
-            {
-                nullString = $" NEW.{fks.ColumnName} IS NOT NULL AND";
-            }
-
-            trigger.Body =
-                $"SELECT RAISE(ROLLBACK, 'update on table {fks.TableName} violates foreign key constraint {triggerName}') WHERE{nullString} (SELECT {fks.ForeignColumnName} FROM {fks.ForeignTableName} WHERE {fks.ForeignColumnName} = NEW.{fks.ColumnName}) IS NULL; ";
-
-            return trigger;
+            var name = MakeTriggerName(fks, "fku");
+            return new TriggerSchema
+                       {
+                           Name = name, Type = TriggerType.Before, Event = TriggerEvent.Update, Table = fks.TableName,
+                           Body = BuildReferenceCheck(fks, "update", name)
+                       };
         }
 
         /// <summary>
-        /// The generate delete trigger.
+        /// Creates the trigger that deletes the referencing rows of a deleted row, or rejects deleting it.
         /// </summary>
-        /// <param name="fks">
-        /// The fks.
-        /// </param>
-        /// <returns>
-        /// The <see cref="TriggerSchema"/>.
-        /// </returns>
         public static TriggerSchema GenerateDeleteTrigger(ForeignKeySchema fks)
         {
-            var trigger = new TriggerSchema
-                              {
-                                  Name = MakeTriggerName(fks, "fkd"), Type = TriggerType.Before, Event = TriggerEvent.Delete,
-                                  Table = fks.ForeignTableName
-                              };
+            var name = MakeTriggerName(fks, "fkd");
+            var condition = string.Join(
+                " AND ",
+                fks.Columns.Select(column => $"[{column.ColumnName}] = OLD.[{column.ForeignColumnName}]"));
 
-            var triggerName = trigger.Name;
-            
-            trigger.Body = !fks.CascadeOnDelete ? $"SELECT RAISE(ROLLBACK, 'delete on table {fks.ForeignTableName} violates foreign key constraint {triggerName}') WHERE (SELECT {fks.ColumnName} FROM {fks.TableName} WHERE {fks.ColumnName} = OLD.{fks.ForeignColumnName}) IS NOT NULL; " : $"DELETE FROM [{fks.TableName}] WHERE {fks.ColumnName} = OLD.{fks.ForeignColumnName}; ";
-            return trigger;
+            return new TriggerSchema
+                       {
+                           Name = name, Type = TriggerType.Before, Event = TriggerEvent.Delete,
+                           Table = fks.ForeignTableName,
+                           Body = fks.CascadeOnDelete
+                                      ? $"DELETE FROM [{fks.TableName}] WHERE {condition}; "
+                                      : $"{BuildRaise("delete", fks.ForeignTableName, name)} WHERE EXISTS (SELECT 1 FROM [{fks.TableName}] WHERE {condition}); "
+                       };
+        }
+
+        private static string BuildReferenceCheck(ForeignKeySchema fks, string action, string triggerName)
+        {
+            // As in SQL Server, a foreign key is not checked if any of its columns is NULL.
+            var notNull = string.Join(" AND ", fks.Columns.Select(column => $"NEW.[{column.ColumnName}] IS NOT NULL"));
+            var condition = string.Join(
+                " AND ",
+                fks.Columns.Select(column => $"[{column.ForeignColumnName}] = NEW.[{column.ColumnName}]"));
+
+            return
+                $"{BuildRaise(action, fks.TableName, triggerName)} WHERE {notNull} AND NOT EXISTS (SELECT 1 FROM [{fks.ForeignTableName}] WHERE {condition}); ";
+        }
+
+        private static string BuildRaise(string action, string table, string triggerName)
+        {
+            var message = $"{action} on table {table} violates foreign key constraint {triggerName}".Replace("'", "''");
+            return $"SELECT RAISE(ROLLBACK, '{message}')";
         }
     }
 }

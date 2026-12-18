@@ -693,8 +693,12 @@ namespace DbAccess
                 for (var i = 0; i < ts.ForeignKeys.Count; i++)
                 {
                     var foreignKey = ts.ForeignKeys[i];
+                    var columns = string.Join(", ", foreignKey.Columns.Select(column => $"[{column.ColumnName}]"));
+                    var foreignColumns = string.Join(
+                        ", ",
+                        foreignKey.Columns.Select(column => $"[{column.ForeignColumnName}]"));
                     var stmt =
-                        $"    FOREIGN KEY ([{foreignKey.ColumnName}])\n        REFERENCES [{foreignKey.ForeignTableName}]([{foreignKey.ForeignColumnName}])";
+                        $"    FOREIGN KEY ({columns})\n        REFERENCES [{foreignKey.ForeignTableName}]({foreignColumns})";
 
                     sb.Append(stmt);
                     if (i < ts.ForeignKeys.Count - 1)
@@ -980,7 +984,7 @@ namespace DbAccess
                     _log.WarnFormat(
                         "removed foreign key [{0}].[{1}], because table [{2}] is not converted",
                         table.TableName,
-                        key.ColumnName,
+                        string.Join(", ", key.Columns.Select(column => column.ColumnName)),
                         key.ForeignTableName);
                 }
 
@@ -1011,7 +1015,7 @@ namespace DbAccess
                               TableName = tableName, TableSchemaName = tschma, Columns = []
                           };
             var cmd = new SqlCommand(
-                "SELECT COLUMN_NAME,COLUMN_DEFAULT,IS_NULLABLE,DATA_TYPE,  (columnproperty(object_id(TABLE_NAME), COLUMN_NAME, 'IsIdentity')) AS [IDENT], CHARACTER_MAXIMUM_LENGTH AS CSIZE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @tableName ORDER BY ORDINAL_POSITION ASC",
+                "SELECT COLUMN_NAME,COLUMN_DEFAULT,IS_NULLABLE,DATA_TYPE,  (columnproperty(object_id(QUOTENAME(TABLE_SCHEMA) + '.' + QUOTENAME(TABLE_NAME)), COLUMN_NAME, 'IsIdentity')) AS [IDENT], CHARACTER_MAXIMUM_LENGTH AS CSIZE FROM INFORMATION_SCHEMA.COLUMNS WHERE TABLE_NAME = @tableName ORDER BY ORDINAL_POSITION ASC",
                 conn);
             cmd.Parameters.AddWithValue("@tableName", tableName);
             using (var reader = cmd.ExecuteReader())
@@ -1119,8 +1123,9 @@ namespace DbAccess
  // using
 
             // Find PRIMARY KEY information
-            var cmd2 = new SqlCommand("EXEC sp_pkeys @table_name", conn);
+            var cmd2 = new SqlCommand("EXEC sp_pkeys @table_name, @table_owner", conn);
             cmd2.Parameters.AddWithValue("@table_name", tableName);
+            cmd2.Parameters.AddWithValue("@table_owner", tschma);
             using (var reader = cmd2.ExecuteReader())
             {
                 res.PrimaryKey = [];
@@ -1262,24 +1267,41 @@ namespace DbAccess
         {
             ts.ForeignKeys = [];
 
-            var cmd = new SqlCommand(
-                @"SELECT   ColumnName = CU.COLUMN_NAME,   ForeignTableName  = PK.TABLE_NAME,   ForeignColumnName = PT.COLUMN_NAME,   DeleteRule = C.DELETE_RULE,   IsNullable = COL.IS_NULLABLE FROM INFORMATION_SCHEMA.REFERENTIAL_CONSTRAINTS C INNER JOIN INFORMATION_SCHEMA.TABLE_CONSTRAINTS FK ON C.CONSTRAINT_NAME = FK.CONSTRAINT_NAME INNER JOIN INFORMATION_SCHEMA.TABLE_CONSTRAINTS PK ON C.UNIQUE_CONSTRAINT_NAME = PK.CONSTRAINT_NAME INNER JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE CU ON C.CONSTRAINT_NAME = CU.CONSTRAINT_NAME INNER JOIN   (     SELECT i1.TABLE_NAME, i2.COLUMN_NAME     FROM  INFORMATION_SCHEMA.TABLE_CONSTRAINTS i1     INNER JOIN INFORMATION_SCHEMA.KEY_COLUMN_USAGE i2 ON i1.CONSTRAINT_NAME = i2.CONSTRAINT_NAME     WHERE i1.CONSTRAINT_TYPE = 'PRIMARY KEY'   ) PT ON PT.TABLE_NAME = PK.TABLE_NAME INNER JOIN INFORMATION_SCHEMA.COLUMNS AS COL ON CU.COLUMN_NAME = COL.COLUMN_NAME AND FK.TABLE_NAME = COL.TABLE_NAME WHERE FK.Table_NAME=@tableName",
+            // A foreign key with several columns has one row per column.
+            using var cmd = new SqlCommand(
+                @"SELECT FK.name AS ConstraintName, C.name AS ColumnName, RT.name AS ForeignTableName, RC.name AS ForeignColumnName, FK.delete_referential_action_desc AS DeleteRule
+FROM sys.foreign_keys FK
+INNER JOIN sys.tables T ON T.object_id = FK.parent_object_id
+INNER JOIN sys.schemas S ON S.schema_id = T.schema_id
+INNER JOIN sys.tables RT ON RT.object_id = FK.referenced_object_id
+INNER JOIN sys.foreign_key_columns FKC ON FKC.constraint_object_id = FK.object_id
+INNER JOIN sys.columns C ON C.object_id = FKC.parent_object_id AND C.column_id = FKC.parent_column_id
+INNER JOIN sys.columns RC ON RC.object_id = FKC.referenced_object_id AND RC.column_id = FKC.referenced_column_id
+WHERE T.name = @tableName AND S.name = @schemaName
+ORDER BY FK.object_id, FKC.constraint_column_id",
                 conn);
             cmd.Parameters.AddWithValue("@tableName", ts.TableName);
+            cmd.Parameters.AddWithValue("@schemaName", ts.TableSchemaName);
 
             using var reader = cmd.ExecuteReader();
+            string previousName = null;
             while (reader.Read())
             {
-                var fkc = new ForeignKeySchema
+                var name = (string) reader["ConstraintName"];
+                if (name != previousName)
                 {
-                    ColumnName = (string) reader["ColumnName"],
-                    ForeignTableName = (string) reader["ForeignTableName"],
-                    ForeignColumnName = (string) reader["ForeignColumnName"],
-                    CascadeOnDelete = (string) reader["DeleteRule"] == "CASCADE",
-                    IsNullable = (string) reader["IsNullable"] == "YES",
-                    TableName = ts.TableName
-                };
-                ts.ForeignKeys.Add(fkc);
+                    ts.ForeignKeys.Add(
+                        new ForeignKeySchema
+                        {
+                            TableName = ts.TableName,
+                            ForeignTableName = (string) reader["ForeignTableName"],
+                            CascadeOnDelete = (string) reader["DeleteRule"] == "CASCADE"
+                        });
+                    previousName = name;
+                }
+
+                ts.ForeignKeys[^1].Columns.Add(
+                    new ForeignKeyColumn((string) reader["ColumnName"], (string) reader["ForeignColumnName"]));
             }
         }
 
