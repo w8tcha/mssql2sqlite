@@ -38,3 +38,9 @@ If connecting fails because the certificate of the SQL Server is not trusted, ti
 ## Points of interest
 
 In order to read the SQL server DB schema, I was mainly using the pseudo `information_schema.table` table. You can find more information about it on the Internet if you want.
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
+
+It is based on [Convert SQL Server DB to SQLite DB](https://www.codeproject.com/Articles/26932/Convert-SQL-Server-DB-to-SQLite-DB) by Liron Levi, published as public domain, and on [mssql2sqlite](https://github.com/GrimaceOfDespair/mssql2sqlite) by GrimaceOfDespair.
